@@ -14,7 +14,10 @@ override with `ANIMA_PYTHON`).
 ./run.sh "..." -m my-model --lora my-lora:0.6 --steps 8 -W 832 -H 1216
 ./run.sh "..." --lora my-lora:0.6 --lora other-lora:0.4  # chain LoRAs, applied in order
 ./run.sh "..." --no-lora                            # remove all LoRAs
-./run.sh --list loras                               # also: models, checkpoints, vaes, samplers, schedulers
+./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
+./run.sh -i output/picture.png                      # upscale + refine an existing image
+./run.sh -i output/picture.png --upscale-by 1 --denoise 0.3   # refine only, same size
+./run.sh --list loras                               # also: models, checkpoints, vaes, upscalers, samplers, schedulers
 ./run.sh "..." --dry-run                            # print the populated workflow JSON, don't load ComfyUI
 ```
 
@@ -34,17 +37,50 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[VAE]` | `vae_name` | `--vae` |
 | `[TEXT2IMG]` | `workflow` (or the bot's `config`), `width`, `height` | `-w`, `-W`, `-H` |
 | `[BASE_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler` | `--steps`, `--cfg`, `--sampler`, `--scheduler` |
+| `[REF_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler`, `denoise` (refine samplers) | `--ref-steps`, `--ref-cfg`, `--ref-sampler`, `--ref-scheduler`, `--denoise` |
+| `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
 
 Model, LoRA and VAE names may leave out the folder and extension, case-insensitively (`my-lora` →
 `anima/my-lora.safetensors`). A name that matches more than one file is an error. `settings.populate()`
 (the port of the bot's `populate_nodes`) writes the values into every matching loader, sampler and
 `Empty*Latent*` node, and only touches inputs that the node already has and that aren't links.
 
+**Base and refine samplers.** A sampler whose latent comes from an empty latent is a *base* sampler and gets
+`[BASE_SAMPLER_CFG]`. One whose latent comes from `VAEEncode` (img2img) or from another sampler (a hires pass)
+is a *refine* sampler and gets `[REF_SAMPLER_CFG]`. For refine samplers, an unset `cfg`/`sampler`/`scheduler`
+falls back to the base value and an unset `steps`/`denoise` keeps the workflow's. The bot's `[UPSCALE] config`
+key is ignored, because it points at a workflow that needs the impact-pack custom nodes.
+
 **LoRA chains** (`workflow.set_loras`): if LoRAs are set (by `--lora` or the config, where `--lora` replaces
 the config's list), the workflow's LoRA nodes are removed and a new chain is inserted in their place. If the
 workflow had no LoRA nodes, the chain goes straight after the model loader. Each LoRA becomes a
 `LoraLoaderModelOnly` node, or a `LoraLoader` (with the CLIP rewired through it) when the original LoRA node or a
 checkpoint loader carried CLIP. If no LoRAs are set, the workflow's own LoRA nodes are left as they are.
+
+## img2img / upscale
+
+`workflows/img2img-api.json` uses core nodes only:
+`LoadImage` → `ImageUpscaleWithModel` (`4x-upscaler.pth`) → `ImageScale` (lanczos, to the target size)
+→ `VAEEncode` → `KSampler` (denoise 0.4) → `VAEDecode` → `SaveImage`.
+
+- The target size is the input size × `--upscale-by`, rounded to a multiple of 16. With a factor of 1 or less,
+  the upscale model is skipped and the image goes straight to `ImageScale`.
+- The input image is passed in memory. `Engine.generate(wf, images={name: pil_image})` swaps every `LoadImage`
+  node whose `image` is `name` for an internal `AnimaLoadImage` node, keyed by the pixel content, so the
+  executor cache is reused only for the same image. Nothing is written to ComfyUI's `input/` dir.
+- `-i IMAGE` (repeatable) refines existing images. With no prompt on the command line, the prompt, negative and
+  seed stored in the image are reused (from its ComfyUI `prompt` chunk, else its A1111 `parameters` text). The
+  stored prompt already has the template applied, so it isn't added again.
+- `-i` also reuses the image's **model and LoRAs** in place of the config's, unless `-m`/`--checkpoint` or
+  `--lora`/`--no-lora` are given. An image made without LoRAs is refined without them. Names from A1111 text
+  (cleaned stems) are matched against the installed files; a model or LoRA that isn't installed is skipped with a
+  warning. Sampler settings, VAE and the upscale settings still come from the config and flags.
+- `--upscale` runs the img2img workflow on each txt2img result in the same process, with the same prompt and seed.
+  Outputs are `<time>_<seed>.png` and `<time>_<seed>_up.png`.
+- Metadata of img2img outputs adds `Denoising strength`, and when the upscale model ran, `Hires upscale` (the net
+  factor) and `Hires upscaler`. Civitai's parser reads these. `Steps`, `Sampler` and so on describe the refine pass.
+
+## Output
 
 PNGs go to `./output/` by default and carry two text chunks:
 
@@ -76,6 +112,12 @@ settings = resolve_names(load_settings().merged(steps=8, loras=[("my-lora", 0.6)
 wf = populate(load_workflow(settings.workflow or "txt2img-api.json"), settings, "1girl, cat ears", seed=7)
 result = engine.generate(wf, progress=lambda ev: print(ev))   # ev["event"]: executing / progress / ...
 result.images[0].save("out.png")                              # PIL images
+
+# img2img / upscale the result, reusing the loaded models
+img = result.images[0]
+wf2 = populate(load_workflow(settings.img2img_workflow or "img2img-api.json"), settings, "1girl, cat ears",
+               seed=7, image_name="base.png", image_size=img.size)
+upscaled = engine.generate(wf2, images={"base.png": img}).images[0]
 ```
 
 ## How it works (`anima_generator/engine.py`)
@@ -100,6 +142,7 @@ result.images[0].save("out.png")                              # PIL images
   the final garbage collection frees tensors through aimdo's `cudaFreeAsync` hook, which calls
   into a torn-down Python and segfaults on exit.
 
-## Timings (8 GB VRAM GPU, txt2img 1024x1328, 8 steps)
+## Timings (8 GB VRAM GPU)
 
-First generation ~20 s (includes model load), next ones ~6 s, identical repeat ~0 s.
+- txt2img 1024x1328, 8 steps: first generation ~20 s (includes model load), next ones ~6 s, identical repeat ~0 s.
+- img2img 896x1152 → 1120x1440 (4x upscale model, 4 refine steps): ~13 s warm, most of it the 4x upscale model.

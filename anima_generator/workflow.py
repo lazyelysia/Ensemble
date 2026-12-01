@@ -183,3 +183,63 @@ def set_loras(workflow: Dict[str, Any], loras: List[Tuple[str, float]]) -> List[
             workflow[nid] = node
             new_ids.append(nid)
     return new_ids
+
+
+# ------------------------------------------------------------------ img2img / upscale
+LOAD_IMAGE_TYPES = ("LoadImage",)
+UPSCALE_WITH_MODEL_TYPES = ("ImageUpscaleWithModel",)
+
+
+def is_sampler(class_type: str) -> bool:
+    return "KSampler" in class_type or "SamplerCustom" in class_type
+
+
+def set_input_image(workflow: Dict[str, Any], name: str) -> List[str]:
+    """Point every ``LoadImage`` node at ``name``, in place. Returns their ids.
+
+    Pass the image itself to ``Engine.generate(..., images={name: pil_image})``.
+    """
+    ids = [nid for nid, n in workflow.items() if n.get("class_type") in LOAD_IMAGE_TYPES]
+    for nid in ids:
+        workflow[nid].setdefault("inputs", {})["image"] = name
+    return ids
+
+
+def bypass_upscale_models(workflow: Dict[str, Any]) -> List[str]:
+    """Remove ``ImageUpscaleWithModel`` nodes, passing their input image straight through.
+
+    Used when the net scale is 1 or less, where running a 4x model only to shrink the
+    result again would be wasted time. The orphaned model loader isn't executed.
+    Returns the removed ids.
+    """
+    removed = []
+    for nid in [k for k, n in workflow.items() if n.get("class_type") in UPSCALE_WITH_MODEL_TYPES]:
+        src = workflow[nid].get("inputs", {}).get("image")
+        if not _is_ref(src):
+            continue
+        del workflow[nid]
+        _rewire(workflow, [nid, 0], src)
+        removed.append(nid)
+    return removed
+
+
+def sampler_role(workflow: Dict[str, Any], sampler_id: str) -> str:
+    """``"refine"`` if the sampler's latent comes from an encoded image (``VAEEncode*``) or
+    from another sampler (a hires pass), ``"base"`` if it comes from an empty latent or
+    can't be traced."""
+    link = workflow.get(str(sampler_id), {}).get("inputs", {}).get("latent_image")
+    if not _is_ref(link):
+        return "base"
+    seen, queue = set(), [str(link[0])]
+    while queue:
+        nid = queue.pop(0)
+        if nid in seen or nid not in workflow:
+            continue
+        seen.add(nid)
+        ct = workflow[nid].get("class_type", "")
+        if ct.startswith("VAEEncode") or is_sampler(ct):
+            return "refine"
+        if ct.startswith("Empty") and "Latent" in ct:
+            return "base"
+        queue.extend(str(v[0]) for v in workflow[nid].get("inputs", {}).values() if _is_ref(v))
+    return "base"

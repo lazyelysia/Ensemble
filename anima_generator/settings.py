@@ -15,8 +15,11 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [VAE]              vae_name
     [TEXT2IMG]         workflow (or the bot's "config"), width, height
     [BASE_SAMPLER_CFG] steps, cfg, sampler, scheduler
+    [REF_SAMPLER_CFG]  steps, cfg, sampler, scheduler, denoise (img2img / refine samplers)
+    [UPSCALE]          workflow, scale, upscale_model (img2img / upscale)
 
-``populate`` is the port of the bot's ``populate_nodes``.
+The bot's ``[UPSCALE] config`` key is ignored: it points at a workflow that needs the
+impact-pack custom nodes. ``populate`` is the port of the bot's ``populate_nodes``.
 """
 
 from __future__ import annotations
@@ -28,7 +31,8 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from .workflow import find_prompt_node_ids, set_loras, set_seed
+from .workflow import (bypass_upscale_models, find_prompt_node_ids, is_sampler, sampler_role,
+                       set_input_image, set_loras, set_seed)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_SEARCH = (
@@ -38,6 +42,10 @@ CONFIG_SEARCH = (
 
 MODEL_LOADERS = ("UNETLoader", "DiffusionModel")
 CHECKPOINT_LOADERS = ("CheckpointLoaderSimple", "CheckpointLoader")
+DEFAULT_TXT2IMG_WORKFLOW = "txt2img-api.json"
+DEFAULT_IMG2IMG_WORKFLOW = "img2img-api.json"
+DEFAULT_UPSCALE = 1.25  # net scale of the img2img pass when nothing else sets it
+SIZE_MULTIPLE = 16      # img2img target sizes are rounded to this (VAE x8, Anima patch x2)
 
 Lora = Tuple[str, float]
 
@@ -57,6 +65,16 @@ class Settings:
     cfg: Optional[float] = None
     sampler: Optional[str] = None
     scheduler: Optional[str] = None
+    # img2img / refine samplers (latent from VAEEncode or another sampler). steps and
+    # denoise fall back to the workflow's values; cfg/sampler/scheduler to the base ones.
+    ref_steps: Optional[int] = None
+    ref_cfg: Optional[float] = None
+    ref_sampler: Optional[str] = None
+    ref_scheduler: Optional[str] = None
+    denoise: Optional[float] = None
+    img2img_workflow: Optional[str] = None
+    upscale_by: Optional[float] = None      # net scale; None -> DEFAULT_UPSCALE
+    upscale_model: Optional[str] = None     # UpscaleModelLoader model_name
     source: Optional[str] = None  # config file these came from, for messages
 
     def merged(self, **overrides: Any) -> "Settings":
@@ -82,6 +100,14 @@ _CONFIG_MAP = (
     ("BASE_SAMPLER_CFG", ("cfg",), "cfg", float),
     ("BASE_SAMPLER_CFG", ("sampler",), "sampler", str),
     ("BASE_SAMPLER_CFG", ("scheduler",), "scheduler", str),
+    ("REF_SAMPLER_CFG", ("steps",), "ref_steps", int),
+    ("REF_SAMPLER_CFG", ("cfg",), "ref_cfg", float),
+    ("REF_SAMPLER_CFG", ("sampler",), "ref_sampler", str),
+    ("REF_SAMPLER_CFG", ("scheduler",), "ref_scheduler", str),
+    ("REF_SAMPLER_CFG", ("denoise",), "denoise", float),
+    ("UPSCALE", ("workflow",), "img2img_workflow", str),
+    ("UPSCALE", ("scale",), "upscale_by", float),
+    ("UPSCALE", ("upscale_model",), "upscale_model", str),
 )
 
 # Placeholder values shipped in the bot's example config; treat as unset.
@@ -137,9 +163,10 @@ def load_settings(path: Optional[str] = None) -> Settings:
     # A relative workflow path is relative to the config file (the bot's paths are
     # relative to its repo, where config.properties lives). Fall back to load_workflow's
     # lookup in workflows/ if it doesn't exist there.
-    wf = values.get("workflow")
-    if wf and not Path(wf).is_absolute() and (p.parent / wf).is_file():
-        values["workflow"] = str(p.parent / wf)
+    for key in ("workflow", "img2img_workflow"):
+        wf = values.get(key)
+        if wf and not Path(wf).is_absolute() and (p.parent / wf).is_file():
+            values[key] = str(p.parent / wf)
 
     return Settings(source=str(p), **values)
 
@@ -196,7 +223,7 @@ def resolve_names(s: Settings, list_files: Callable[[str], List[str]]) -> Settin
     e.g. ``folder_paths.get_filename_list``."""
     out: Dict[str, Any] = {}
     for field, folder in (("diffusion_model", "diffusion_models"), ("checkpoint", "checkpoints"),
-                          ("vae", "vae")):
+                          ("vae", "vae"), ("upscale_model", "upscale_models")):
         v = getattr(s, field)
         if v:
             out[field] = resolve_name(v, list_files(folder), field.replace("_", " "))
@@ -217,23 +244,37 @@ def apply_template(prompt: str, template: Optional[str]) -> str:
     return f"{prompt.rstrip(', ')}, {template}"
 
 
+def upscale_size(size: Tuple[int, int], factor: float) -> Tuple[int, int]:
+    """Target size for an img2img pass: ``size * factor``, rounded to SIZE_MULTIPLE."""
+    return tuple(max(SIZE_MULTIPLE, round(d * factor / SIZE_MULTIPLE) * SIZE_MULTIPLE) for d in size)
+
+
 def populate(workflow: Dict[str, Any], s: Settings, prompt: str,
-             negative: Optional[str] = None, seed: Optional[int] = None) -> Dict[str, Any]:
+             negative: Optional[str] = None, seed: Optional[int] = None,
+             image_name: Optional[str] = None, image_size: Optional[Tuple[int, int]] = None,
+             use_template: bool = True) -> Dict[str, Any]:
     """Write prompts, seed, models and sampler settings into an API workflow, in place.
 
     Port of ComfyUI-DiscordBot's ``populate_nodes``:
 
-    - positive prompt = ``prompt`` + ``pos_template``;
+    - positive prompt = ``prompt`` + ``pos_template`` (unless ``use_template`` is false);
     - negative prompt = ``negative`` if given, else ``neg_template``, else the workflow's;
     - every loader/sampler/latent node of a matching type gets the non-None settings;
       inputs are only set where the node already has them, and linked inputs are left alone;
+    - base samplers (fed by an empty latent) get the base settings; refine samplers (fed by
+      ``VAEEncode`` or another sampler) get the ``ref_*`` settings and ``denoise``;
     - ``loras`` (if not None) replaces the workflow's LoRA nodes with a chain, see
       ``workflow.set_loras``.
+
+    img2img: ``image_name`` is written into every ``LoadImage`` node (pass the image to
+    ``Engine.generate(images={image_name: img})``). With ``image_size`` (the input image's
+    size), every ``ImageScale`` node is set to ``upscale_size(image_size, upscale_by)``, and
+    the upscale model is skipped when ``upscale_by <= 1``.
     """
     pos_id, neg_id = find_prompt_node_ids(workflow)
     if pos_id is None:
         raise ValueError("could not find a positive prompt node connected to a sampler")
-    workflow[pos_id]["inputs"]["text"] = apply_template(prompt, s.pos_template)
+    workflow[pos_id]["inputs"]["text"] = apply_template(prompt, s.pos_template if use_template else None)
     neg = negative if negative is not None else s.neg_template
     if neg_id is not None and neg is not None:
         workflow[neg_id]["inputs"]["text"] = neg
@@ -244,11 +285,21 @@ def populate(workflow: Dict[str, Any], s: Settings, prompt: str,
     if s.loras is not None:
         set_loras(workflow, s.loras)
 
+    if image_name is not None and not set_input_image(workflow, image_name):
+        raise ValueError("the workflow has no LoadImage node for the input image")
+    factor = s.upscale_by if s.upscale_by is not None else DEFAULT_UPSCALE
+    target = upscale_size(image_size, factor) if image_size else None
+    if image_size and factor <= 1:
+        bypass_upscale_models(workflow)
+
     def put(inputs: dict, key: str, value: Any) -> None:
         if value is not None and key in inputs and not isinstance(inputs[key], list):
             inputs[key] = value
 
-    for node in workflow.values():
+    def first(*values: Any) -> Any:
+        return next((v for v in values if v is not None), None)
+
+    for nid, node in workflow.items():
         ct = node.get("class_type", "")
         inputs = node.setdefault("inputs", {})
         if ct in MODEL_LOADERS:
@@ -257,7 +308,15 @@ def populate(workflow: Dict[str, Any], s: Settings, prompt: str,
             put(inputs, "ckpt_name", s.checkpoint)
         elif ct == "VAELoader":
             put(inputs, "vae_name", s.vae)
-        elif "KSampler" in ct or "SamplerCustom" in ct:
+        elif ct == "UpscaleModelLoader":
+            put(inputs, "model_name", s.upscale_model)
+        elif is_sampler(ct) and sampler_role(workflow, nid) == "refine":
+            put(inputs, "steps", s.ref_steps)
+            put(inputs, "cfg", first(s.ref_cfg, s.cfg))
+            put(inputs, "sampler_name", first(s.ref_sampler, s.sampler))
+            put(inputs, "scheduler", first(s.ref_scheduler, s.scheduler))
+            put(inputs, "denoise", s.denoise)
+        elif is_sampler(ct):
             put(inputs, "steps", s.steps)
             put(inputs, "cfg", s.cfg)
             put(inputs, "sampler_name", s.sampler)
@@ -265,4 +324,7 @@ def populate(workflow: Dict[str, Any], s: Settings, prompt: str,
         elif ct.startswith("Empty") and "Latent" in ct:
             put(inputs, "width", s.width)
             put(inputs, "height", s.height)
+        elif ct == "ImageScale" and target:
+            put(inputs, "width", target[0])
+            put(inputs, "height", target[1])
     return workflow

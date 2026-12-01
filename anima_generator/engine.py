@@ -26,6 +26,9 @@ DEFAULT_COMFY_DIR = os.environ.get("ANIMA_COMFY_DIR", "~/ComfyUI")
 # Output node classes in a workflow that get swapped for the in-memory capture node.
 _SAVE_NODE_TYPES = ("SaveImage", "PreviewImage")
 _CAPTURE_NODE_TYPE = "AnimaCaptureImage"
+# LoadImage nodes whose image is supplied in memory get swapped for this node.
+_LOAD_NODE_TYPES = ("LoadImage",)
+_INPUT_NODE_TYPE = "AnimaLoadImage"
 
 ProgressCallback = Callable[[dict], None]
 
@@ -79,6 +82,7 @@ class Engine:
         self.verbose = verbose
         self._lock = threading.Lock()
         self._captured: dict[str, list] = {}
+        self._inputs: dict[str, Any] = {}  # content key -> PIL image, for AnimaLoadImage
         self._server = _HeadlessServer()
         self._started = False
 
@@ -149,6 +153,7 @@ class Engine:
         asyncio.run(nodes.init_extra_nodes(init_custom_nodes=False, init_api_nodes=False))
         mm.set_cudnn_benchmark()
         nodes.NODE_CLASS_MAPPINGS[_CAPTURE_NODE_TYPE] = self._make_capture_node()
+        nodes.NODE_CLASS_MAPPINGS[_INPUT_NODE_TYPE] = self._make_input_node()
 
         # Same cache configuration main.py uses by default.
         cache_ram = min(10.0, max(2.0, mm.total_ram * 0.10 / 1024.0))
@@ -182,6 +187,7 @@ class Engine:
             self._executor.reset()
             self._executor = None
             self._captured.clear()
+            self._inputs.clear()
             mm.unload_all_models()
             gc.collect()
             mm.soft_empty_cache()
@@ -216,6 +222,31 @@ class Engine:
 
         return AnimaCaptureImage
 
+    def _make_input_node(self):
+        inputs = self._inputs
+
+        class AnimaLoadImage:
+            """LoadImage that takes the image from memory instead of ComfyUI's input dir.
+
+            ``image`` is a key derived from the pixel content, so the executor's cache is
+            only reused when the image itself is the same.
+            """
+
+            @classmethod
+            def INPUT_TYPES(cls):
+                return {"required": {"image": ("STRING", {"default": ""})}}
+
+            RETURN_TYPES = ("IMAGE", "MASK")
+            FUNCTION = "load"
+            CATEGORY = "image"
+
+            def load(self, image):
+                if image not in inputs:
+                    raise ValueError(f"no in-memory image for key {image!r}")
+                return pil_to_tensor(inputs[image])
+
+        return AnimaLoadImage
+
     def _progress_hook(self, value, total, preview_image, prompt_id=None, node_id=None):
         from comfy_execution.utils import get_executing_context
         import comfy.model_management as mm
@@ -231,21 +262,38 @@ class Engine:
 
     # -------------------------------------------------------------- execution
     @staticmethod
-    def prepare(workflow: dict) -> dict:
-        """Return a copy with SaveImage/PreviewImage replaced by the capture node."""
+    def prepare(workflow: dict, image_keys: Optional[dict] = None) -> dict:
+        """Return a copy with SaveImage/PreviewImage replaced by the capture node, and
+        LoadImage nodes whose ``image`` is in ``image_keys`` (name -> content key)
+        replaced by the in-memory input node."""
         wf = copy.deepcopy(workflow)
+        image_keys = image_keys or {}
         for node in wf.values():
-            if node.get("class_type") in _SAVE_NODE_TYPES:
+            ct, inputs = node.get("class_type"), node.get("inputs", {})
+            if ct in _SAVE_NODE_TYPES:
                 node["class_type"] = _CAPTURE_NODE_TYPE
-                node["inputs"] = {"images": node["inputs"]["images"]}
+                node["inputs"] = {"images": inputs["images"]}
+            elif ct in _LOAD_NODE_TYPES and inputs.get("image") in image_keys:
+                node["class_type"] = _INPUT_NODE_TYPE
+                node["inputs"] = {"image": image_keys[inputs["image"]]}
         return wf
 
-    def generate(self, workflow: dict, progress: Optional[ProgressCallback] = None) -> GenerationResult:
-        """Run an API-format workflow and return its output images as PIL images."""
+    def generate(self, workflow: dict, progress: Optional[ProgressCallback] = None,
+                 images: Optional[dict] = None) -> GenerationResult:
+        """Run an API-format workflow and return its output images as PIL images.
+
+        ``images`` maps names to PIL images: every ``LoadImage`` node whose ``image`` input
+        is one of those names gets that image from memory (see ``workflow.set_input_image``).
+        Other ``LoadImage`` nodes read ComfyUI's input dir as usual.
+        """
         import asyncio
 
         self.start()
-        wf = self.prepare(workflow)
+        from PIL import ImageOps
+        # Apply EXIF orientation before keying, so the key matches the pixels loaded.
+        images = {name: ImageOps.exif_transpose(img) for name, img in (images or {}).items()}
+        image_keys = {name: _image_key(img) for name, img in images.items()}
+        wf = self.prepare(workflow, image_keys)
         prompt_id = str(uuid.uuid4())
 
         with self._lock:
@@ -257,6 +305,8 @@ class Engine:
                 raise WorkflowError(_format_validation_error(error, node_errors, wf))
 
             self._captured.clear()
+            self._inputs.clear()
+            self._inputs.update({image_keys[n]: img for n, img in images.items()})
             self._server.callback = progress
             self._server.last_prompt_id = prompt_id
             try:
@@ -264,6 +314,7 @@ class Engine:
                 self._executor.execute(wf, prompt_id, {"client_id": "local"}, outputs)
             finally:
                 self._server.callback = None
+                self._inputs.clear()
 
             messages = list(self._executor.status_messages)
             if not self._executor.success:
@@ -302,6 +353,31 @@ def tensor_to_pil(t) -> list:
 
     arr = (t.float().clamp(0, 1).numpy() * 255.0).round().astype(np.uint8)
     return [Image.fromarray(a) for a in arr]
+
+
+def pil_to_tensor(img) -> tuple:
+    """PIL image -> (IMAGE, MASK) the way ComfyUI's LoadImage builds them: RGB float 0-1
+    in BHWC, mask = 1 - alpha (or 64x64 zeros without alpha). EXIF orientation is applied
+    by ``Engine.generate``."""
+    import numpy as np
+    import torch
+    import comfy.model_management as mm
+
+    dtype, device = mm.intermediate_dtype(), mm.intermediate_device()
+    rgb = torch.from_numpy(np.array(img.convert("RGB")).astype(np.float32) / 255.0)[None,]
+    if "A" in img.getbands():
+        mask = 1.0 - torch.from_numpy(np.array(img.getchannel("A")).astype(np.float32) / 255.0)
+    else:
+        mask = torch.zeros((64, 64), dtype=torch.float32)
+    return rgb.to(device=device, dtype=dtype), mask.unsqueeze(0).to(device=device, dtype=dtype)
+
+
+def _image_key(img) -> str:
+    """Content key for an in-memory input image (size, mode and pixels)."""
+    import hashlib
+    h = hashlib.sha256(f"{img.mode}:{img.size}".encode())
+    h.update(img.tobytes())
+    return f"anima-input-{h.hexdigest()[:24]}"
 
 
 def _format_validation_error(error, node_errors, wf) -> str:

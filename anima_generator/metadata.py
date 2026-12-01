@@ -8,7 +8,8 @@ Format (what Civitai's automatic1111 parser in @civitai/generation-metadata expe
     Model hash: 0123456789, Model: name, VAE hash: ..., VAE: name, Lora hashes: "name: hash",
     Version: ComfyUI ..., Hashes: {"model": "...", "lora:name": "...", "vae": "..."}
 
-(the details line is a single line). Hashes are AutoV2 (first 10 hex chars of the file's
+(the details line is a single line). img2img outputs also get ``Denoising strength`` and,
+when an upscale model ran, ``Hires upscaler`` and ``Hires upscale`` (the net factor). Hashes are AutoV2 (first 10 hex chars of the file's
 SHA-256), which Civitai uses to link resources. Values are extracted by tracing the executed
 API workflow graph upstream from its output node, so unused loaders are ignored.
 """
@@ -167,7 +168,7 @@ def extract_params(wf: dict) -> Dict[str, Any]:
         "cfg": _resolve(wf, s.get("cfg"), "cfg"),
         "seed": _resolve(wf, s.get("seed", s.get("noise_seed")), "seed"),
         "denoise": _resolve(wf, s.get("denoise", 1.0), "denoise"),
-        "model": None, "loras": [], "vae": None,
+        "model": None, "loras": [], "vae": None, "upscaler": None,
     }
 
     for nid in _upstream(wf, str(s["model"][0])) if _is_link(s.get("model")) else []:
@@ -186,6 +187,11 @@ def extract_params(wf: dict) -> Dict[str, Any]:
         if wf[nid].get("class_type") == "VAELoader":
             p["vae"] = wf[nid]["inputs"].get("vae_name")
             break
+    for nid in reach:
+        if wf[nid].get("class_type") == "UpscaleModelLoader" and any(
+                wf[c].get("class_type") == "ImageUpscaleWithModel" for c in reach):
+            p["upscaler"] = wf[nid]["inputs"].get("model_name")
+            break
     return p
 
 
@@ -194,7 +200,7 @@ def _num(x: Any) -> str:
     return f"{x:g}" if isinstance(x, float) else str(x)
 
 
-def _clean_name(filename: str) -> str:
+def clean_name(filename: str) -> str:
     """Model name as A1111 shows it: file stem, no folders; safe for Civitai's parsers."""
     stem = Path(filename).stem
     return re.sub(r"[^A-Za-z0-9_.-]", "_", stem)
@@ -205,8 +211,11 @@ def _clean_value(v: str) -> str:
     return re.sub(r"[,:\n]", " ", str(v)).strip()
 
 
-def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = None) -> Optional[str]:
-    """Build the A1111 "parameters" text for an executed workflow and output image size."""
+def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = None,
+                     source_size: Optional[Tuple[int, int]] = None) -> Optional[str]:
+    """Build the A1111 "parameters" text for an executed workflow and output image size.
+
+    ``source_size`` is the input image's size for img2img, used for ``Hires upscale``."""
     p = extract_params(wf)
     if not p:
         return None
@@ -214,7 +223,7 @@ def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = N
     hashes: Dict[str, str] = {}
     lora_tags, lora_hashes = [], []
     for fname, weight in p["loras"]:
-        name = _clean_name(fname)
+        name = clean_name(fname)
         lora_tags.append(f"<lora:{name}:{_num(weight)}>")
         h = _model_hash("loras", fname)
         if h:
@@ -239,7 +248,7 @@ def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = N
         if h:
             d.append(("Model hash", h))
             hashes["model"] = h
-        d.append(("Model", _clean_name(fname)))
+        d.append(("Model", clean_name(fname)))
     if p["vae"]:
         h = _model_hash("vae", p["vae"])
         if h:
@@ -248,6 +257,10 @@ def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = N
         d.append(("VAE", _clean_value(p["vae"])))
     if isinstance(p["denoise"], (int, float)) and p["denoise"] < 1:
         d.append(("Denoising strength", p["denoise"]))
+    if p["upscaler"]:
+        if source_size and source_size[0]:
+            d.append(("Hires upscale", round(size[0] / source_size[0], 3)))
+        d.append(("Hires upscaler", clean_name(p["upscaler"])))
     if lora_hashes:
         d.append(("Lora hashes", '"' + ", ".join(lora_hashes) + '"'))
     if version:
@@ -265,3 +278,59 @@ def build_parameters(wf: dict, size: Tuple[int, int], version: Optional[str] = N
     if negative:
         text += f"\nNegative prompt: {negative}"
     return f"{text}\n{details}"
+
+
+# --------------------------------------------------------------------------- reading
+def params_from_image(img) -> Dict[str, Any]:
+    """Generation info stored in a PNG: from its ComfyUI ``prompt`` chunk if there is one,
+    else from A1111 ``parameters`` text. Missing values are None.
+
+    - ``positive``: as generated, i.e. with the template already applied, without ``<lora:>`` tags;
+    - ``model``: ``(folder, name)``; folder is None when it came from A1111 text (``Model: stem``);
+    - ``loras``: ``[(name, strength)]`` in the order applied, ``[]`` if the image used none.
+      From A1111 text, names are the cleaned stems of the ``<lora:>`` tags.
+    """
+    info = getattr(img, "info", {}) or {}
+    out: Dict[str, Any] = {"positive": None, "negative": None, "seed": None,
+                           "model": None, "loras": None}
+    try:
+        wf = json.loads(info["prompt"]) if "prompt" in info else None
+    except (TypeError, ValueError):
+        wf = None
+    if isinstance(wf, dict):
+        try:
+            p = extract_params(wf)
+        except Exception:
+            logging.debug("could not read the ComfyUI prompt chunk", exc_info=True)
+            p = {}
+        if p:
+            out["positive"] = p["positive"] or None
+            out["negative"] = p["negative"] or None
+            out["seed"] = p["seed"] if isinstance(p["seed"], int) else None
+            out["model"] = p["model"] if p["model"] and p["model"][1] else None
+            out["loras"] = [(n, w) for n, w in p["loras"] if n]
+            return out
+
+    text = info.get("parameters")
+    if not isinstance(text, str) or not text.strip():
+        return out
+    lines = text.strip().split("\n")
+    details = ""
+    if lines and lines[-1].startswith("Steps: "):
+        details = lines.pop()
+    neg_at = next((i for i, l in enumerate(lines) if l.startswith("Negative prompt: ")), None)
+    pos_lines = lines if neg_at is None else lines[:neg_at]
+    pos_text = "\n".join(pos_lines)
+    out["loras"] = [(n.strip(), float(w)) for n, w in re.findall(r"<lora:([^:>]+):(-?[\d.]+)>", pos_text)]
+    positive = re.sub(r"\s*<lora:[^>]+>", "", pos_text).strip()
+    out["positive"] = positive or None
+    if neg_at is not None:
+        neg = "\n".join(lines[neg_at:])[len("Negative prompt: "):].strip()
+        out["negative"] = neg or None
+    m = re.search(r"(?:^|, )Model: ([^,]+)", details)
+    if m:
+        out["model"] = (None, m.group(1).strip())
+    m = re.search(r"(?:^|, )Seed: (\d+)", details)
+    if m:
+        out["seed"] = int(m.group(1))
+    return out
