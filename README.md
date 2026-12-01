@@ -21,6 +21,34 @@ override with `ANIMA_PYTHON`).
 ./run.sh "..." --dry-run                            # print the populated workflow JSON, don't load ComfyUI
 ```
 
+## GUI
+
+```sh
+./run-gui.sh                       # also: -c CONFIG, --comfy-dir DIR, -v
+```
+
+PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once:
+
+```sh
+~/ComfyUI/venv/bin/python -m pip install --target deps PySide6-Essentials
+```
+
+- The form starts from the config file (else the workflow JSON). A combo set to `(workflow's)` leaves that
+  setting to the workflow. An unchecked **LoRA chain** keeps the workflow's own LoRA nodes; a checked, empty one
+  removes them (`--no-lora`).
+- **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs. **Cancel** (Esc) interrupts the running
+  job through `Engine.interrupt()` and clears the queue. The progress bar follows the sampler steps.
+- **Upscale each new image** is `--upscale`. **Upscale / refine** on a selected image is `-i`: it reuses the image's
+  prompt, negative and seed, and its model and LoRAs unless "Refine with the image's model and LoRAs" is unchecked.
+- **Load settings** copies a selected image's prompt (with the template stripped), negative, seed, model, LoRAs and,
+  for txt2img images, size, steps and CFG into the form.
+- The history strip shows the output folder, newest first. Drop images onto the window, or use File → Open image,
+  to add others. Double-click the preview to open the file.
+- The prompt, negative, seed mode, output folder and window layout are remembered (`~/.config/anima-generator/anima-generator.conf`).
+  The other fields are read from the config file on each start.
+- The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the
+  window waits for it to unload the models (see Shutdown below).
+
 ## Settings
 
 Each setting is taken from the first of these that sets it: CLI flags, then the config file, then the

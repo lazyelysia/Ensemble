@@ -14,19 +14,19 @@ given without folder or extension.
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import logging
 import random
 import sys
 import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 from anima_generator.engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
+from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
+                                      save_images, stamp)
 from anima_generator.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
-                                      load_settings, parse_loras, populate, resolve_name, resolve_names)
+                                      load_settings, parse_loras, populate, resolve_names)
 from anima_generator.workflow import load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
@@ -36,18 +36,6 @@ LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras":
 SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "width", "height", "steps", "cfg",
                  "sampler", "scheduler", "ref_steps", "ref_cfg", "ref_sampler", "ref_scheduler", "denoise",
                  "img2img_workflow", "upscale_by", "upscale_model")
-
-
-@dataclass
-class Source:
-    """An input image for img2img, with whatever generation info it carries."""
-    path: Path
-    image: object  # PIL.Image.Image
-    positive: Optional[str]
-    negative: Optional[str]
-    seed: Optional[int]
-    model: Optional[tuple]   # (folder or None, name)
-    loras: Optional[list]    # [(name, strength)]; None if the image says nothing
 
 
 def main() -> int:
@@ -135,7 +123,7 @@ def main() -> int:
         logging.info("config: %s", settings.source)
 
     try:
-        sources = [_load_source(p) for p in a.img2img or []]
+        sources = [load_source(p) for p in a.img2img or []]
     except OSError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -156,7 +144,7 @@ def main() -> int:
             seed = a.seed if a.seed is not None else random_seed
             out = populate(load_workflow(txt_wf), settings, a.prompt, a.negative, seed)
             if a.upscale:
-                size = _latent_size(out)
+                size = latent_size(out)
                 out = {"txt2img": out, "img2img": populate(
                     load_workflow(i2i_wf), settings, a.prompt, a.negative, seed,
                     image_name="base.png", image_size=size)}
@@ -189,20 +177,14 @@ def main() -> int:
         result = engine.generate(wf, progress=_print_progress(wf), images=images)
         print(file=sys.stderr)
         logging.info("generated %d image(s) in %.1fs", len(result.images), time.perf_counter() - t1)
-        saved = []
-        for j, img in enumerate(result.images):
-            name = f"{stem}_{j}" if len(result.images) > 1 else stem
-            path, n = out_dir / f"{name}.png", 1
-            while path.exists():  # same second and seed, e.g. a repeated -i
-                path, n = out_dir / f"{name}-{n}.png", n + 1
-            img.save(path, pnginfo=_png_metadata(result.workflow, img.size, source_size))
+        saved = save_images(result.images, result.workflow, out_dir, stem, source_size)
+        for path in saved:
             print(path)
-            saved.append((path, img))
-        return saved
+        return list(zip(saved, result.images))
 
     def img2img(img, name: str, prompt: str, negative: Optional[str], seed: int, stem: str,
                 use_template: bool = True, s: Settings = settings) -> list:
-        wf = populate(_copy(i2i_base), s, prompt, negative, seed,
+        wf = populate(copy_workflow(i2i_base), s, prompt, negative, seed,
                       image_name=name, image_size=img.size, use_template=use_template)
         return run(wf, stem, images={name: img}, source_size=img.size)
 
@@ -220,13 +202,13 @@ def main() -> int:
                              ", ".join(f"{n}:{w:g}" for n, w in s.loras) if s.loras is not None else "(workflow's)")
                 for i in range(a.count):
                     img2img(src.image, src.path.name, prompt, negative, seed + i,
-                            f"{_stamp()}_{seed + i}_{src.path.stem}_up", use_template, s)
+                            f"{stamp()}_{seed + i}_{src.path.stem}_up", use_template, s)
         else:
             seed = a.seed if a.seed is not None else random_seed
             base = load_workflow(txt_wf)
             for i in range(a.count):
-                wf = populate(_copy(base), settings, a.prompt, a.negative, seed + i)
-                for path, img in run(wf, f"{_stamp()}_{seed + i}"):
+                wf = populate(copy_workflow(base), settings, a.prompt, a.negative, seed + i)
+                for path, img in run(wf, f"{stamp()}_{seed + i}"):
                     if a.upscale:
                         img2img(img, path.name, a.prompt, a.negative, seed + i, f"{path.stem}_up")
     except (WorkflowError, ValueError) as e:
@@ -235,59 +217,10 @@ def main() -> int:
     return 0
 
 
-def _load_source(path: Path) -> Source:
-    from PIL import Image
-    from anima_generator.metadata import params_from_image
-    img = Image.open(path)
-    img.load()
-    p = params_from_image(img)
-    return Source(path, img, p["positive"], p["negative"], p["seed"], p["model"], p["loras"])
-
-
-_MODEL_FIELDS = {"diffusion_models": "diffusion_model", "checkpoints": "checkpoint"}
-
-
 def _inherit(settings: Settings, src: Source, a, list_files=None) -> Settings:
-    """Settings for one -i source: its model and LoRAs replace the config's, unless flags
-    set them (-m/--checkpoint, --lora/--no-lora). With ``list_files`` the inherited names
-    are matched against the installed files; ones that aren't installed are skipped with a
-    warning (the model then stays the config's)."""
-    over = {}
-    if src.model and not (a.diffusion_model or a.checkpoint):
-        folder, name = src.model
-        for f in [folder] if folder in _MODEL_FIELDS else list(_MODEL_FIELDS):
-            found = _find_installed(name, list_files(f)) if list_files else name
-            if found:
-                over[_MODEL_FIELDS[f]] = found
-                break
-        else:
-            logging.warning("%s: model %r is not installed; using %s", src.path, name,
-                            settings.diffusion_model or settings.checkpoint or "the workflow's")
-    if src.loras is not None and not (a.lora or a.no_lora):
-        avail = list_files("loras") if list_files else None
-        loras = []
-        for name, strength in src.loras:
-            found = _find_installed(name, avail) if avail is not None else name
-            if found:
-                loras.append((found, strength))
-            else:
-                logging.warning("%s: LoRA %r is not installed; skipping it", src.path, name)
-        over["loras"] = loras
-    return dataclasses.replace(settings, **over)
-
-
-def _find_installed(name: str, avail: list) -> Optional[str]:
-    """``name`` as an installed file: exact, basename or stem (resolve_name), else the cleaned
-    stem that A1111 metadata uses. None if not installed or ambiguous."""
-    from anima_generator.metadata import clean_name
-    try:
-        found = resolve_name(name, avail)
-    except ValueError:
-        return None
-    if found in avail:
-        return found
-    hits = [f for f in avail if clean_name(f).lower() == name.lower()]
-    return hits[0] if len(hits) == 1 else None
+    """Settings for one -i source: its model and LoRAs, unless flags set them."""
+    return inherit(settings, src, keep_model=bool(a.diffusion_model or a.checkpoint),
+                   keep_loras=bool(a.lora or a.no_lora), list_files=list_files)
 
 
 def _source_prompt(a, src: Source, random_seed: int):
@@ -302,22 +235,6 @@ def _source_prompt(a, src: Source, random_seed: int):
     return prompt, negative, seed, use_template
 
 
-def _latent_size(wf: dict):
-    for node in wf.values():
-        ct, inp = node.get("class_type", ""), node.get("inputs", {})
-        if ct.startswith("Empty") and "Latent" in ct and isinstance(inp.get("width"), int):
-            return inp["width"], inp.get("height")
-    return None
-
-
-def _copy(wf: dict) -> dict:
-    return json.loads(json.dumps(wf))
-
-
-def _stamp() -> str:
-    return time.strftime("%Y%m%d-%H%M%S")
-
-
 def _print_progress(wf: dict):
     def cb(ev: dict) -> None:
         if ev["event"] == "executing" and ev.get("node"):
@@ -330,24 +247,6 @@ def _print_progress(wf: dict):
             sys.stderr.write(f"\r\033[K{ct} [{bar:<20}] {v}/{m}")
         sys.stderr.flush()
     return cb
-
-
-def _png_metadata(workflow: dict, size: tuple, source_size: Optional[tuple] = None):
-    """A1111 "parameters" (read by Civitai and most image browsers) plus the ComfyUI
-    "prompt" chunk, so the PNG can still be dragged back into ComfyUI."""
-    from PIL.PngImagePlugin import PngInfo
-    from anima_generator.metadata import build_parameters
-    try:
-        import comfyui_version
-        version = f"ComfyUI v{comfyui_version.__version__}"
-    except ImportError:
-        version = "ComfyUI"
-    info = PngInfo()
-    params = build_parameters(workflow, size, version=f"anima-generator {version}", source_size=source_size)
-    if params:
-        info.add_text("parameters", params)
-    info.add_text("prompt", json.dumps(workflow))
-    return info
 
 
 if __name__ == "__main__":
