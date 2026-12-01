@@ -77,9 +77,11 @@ class _HeadlessServer:
 
 
 class Engine:
-    def __init__(self, comfy_dir: str = DEFAULT_COMFY_DIR, verbose: bool = False) -> None:
+    def __init__(self, comfy_dir: str = DEFAULT_COMFY_DIR, verbose: bool = False,
+                 fast_disk: bool = False) -> None:
         self.comfy_dir = os.path.abspath(comfy_dir)
         self.verbose = verbose
+        self.fast_disk = fast_disk
         self._lock = threading.Lock()
         self._captured: dict[str, list] = {}
         self._inputs: dict[str, Any] = {}  # content key -> PIL image, for AnimaLoadImage
@@ -102,6 +104,11 @@ class Engine:
         # Args parsing is off unless comfy.options.enable_args_parsing() is called,
         # so cli_args parses [] and leaves our sys.argv alone.
         from comfy.cli_args import args, enables_dynamic_vram
+        if self.fast_disk:
+            # Load weights backed by the model files (reclaimable page cache) instead of
+            # copying them into RAM. ComfyUI only does this by itself on disks it detects
+            # as fast NVMe.
+            args.fast_disk = True
 
         os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
         os.environ.setdefault("DO_NOT_TRACK", "1")

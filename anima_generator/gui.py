@@ -94,9 +94,9 @@ class Worker(QThread):
     error = Signal(str, str)        # message, details
     job_finished = Signal(str)
 
-    def __init__(self, comfy_dir: str, verbose: bool = False) -> None:
+    def __init__(self, comfy_dir: str, verbose: bool = False, fast_disk: bool = False) -> None:
         super().__init__()
-        self.engine = Engine(comfy_dir, verbose=verbose)
+        self.engine = Engine(comfy_dir, verbose=verbose, fast_disk=fast_disk)
         self._queue: "queue.Queue" = queue.Queue()
         self._next_id = 1
         self._cancel_below = 0   # jobs with an id below this are cancelled
@@ -422,7 +422,8 @@ class LoraChain(QGroupBox):
 
 # ====================================================================== window
 class MainWindow(QMainWindow):
-    def __init__(self, config: Optional[str], comfy_dir: str, verbose: bool) -> None:
+    def __init__(self, config: Optional[str], comfy_dir: str, verbose: bool,
+                 fast_disk: bool = False) -> None:
         super().__init__()
         self.setWindowTitle("Anima Generator")
         self.setAcceptDrops(True)
@@ -446,7 +447,7 @@ class MainWindow(QMainWindow):
         self._restore()
         self._scan_history()
 
-        self.worker = Worker(comfy_dir, verbose)
+        self.worker = Worker(comfy_dir, verbose, fast_disk)
         w = self.worker
         w.ready.connect(self._on_ready)
         w.start_failed.connect(self._on_start_failed)
@@ -1091,6 +1092,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("-c", "--config", default=None,
                     help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
     ap.add_argument("--comfy-dir", default=DEFAULT_COMFY_DIR)
+    ap.add_argument("--fast-disk", action="store_true",
+                    help="keep model weights backed by the model files instead of copying them "
+                         "into RAM: much less RAM, may be slower on slow disks")
     ap.add_argument("-v", "--verbose", action="store_true")
     a, qt_args = ap.parse_known_args(argv)
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
@@ -1100,6 +1104,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName("Anima Generator")
-    win = MainWindow(a.config, a.comfy_dir, a.verbose)
+    win = MainWindow(a.config, a.comfy_dir, a.verbose, a.fast_disk)
     win.show()
     return app.exec()

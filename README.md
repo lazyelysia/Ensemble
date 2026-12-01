@@ -19,12 +19,18 @@ override with `ANIMA_PYTHON`).
 ./run.sh -i output/picture.png --upscale-by 1 --denoise 0.3   # refine only, same size
 ./run.sh --list loras                               # also: models, checkpoints, vaes, upscalers, samplers, schedulers
 ./run.sh "..." --dry-run                            # print the populated workflow JSON, don't load ComfyUI
+./run.sh "..." --fast-disk                          # read model weights from disk instead of copying them into RAM
 ```
+
+**RAM.** By default ComfyUI copies the model weights into RAM unless it detects the model disk as fast
+NVMe (about 8 GB peak for txt2img + upscale with the default models). `--fast-disk` keeps them backed by
+the model files instead, as reclaimable page cache (about 2.6 GB peak, same images). The first load reads
+the files from disk, so it is slower on slow disks.
 
 ## GUI
 
 ```sh
-./run-gui.sh                       # also: -c CONFIG, --comfy-dir DIR, -v
+./run-gui.sh                       # also: -c CONFIG, --comfy-dir DIR, --fast-disk, -v
 ```
 
 PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once:

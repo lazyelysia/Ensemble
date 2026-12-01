@@ -94,6 +94,9 @@ def main() -> int:
                     help="print the populated workflow JSON and exit, without loading ComfyUI "
                          "(names are not resolved)")
     ap.add_argument("--comfy-dir", default=DEFAULT_COMFY_DIR)
+    ap.add_argument("--fast-disk", action="store_true",
+                    help="keep model weights backed by the model files instead of copying them "
+                         "into RAM: much less RAM, may be slower on slow disks")
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
 
@@ -152,7 +155,7 @@ def main() -> int:
         return 0
 
     t0 = time.perf_counter()
-    engine = Engine(a.comfy_dir, verbose=a.verbose)
+    engine = Engine(a.comfy_dir, verbose=a.verbose, fast_disk=a.fast_disk)
     engine.start()
     logging.info("ComfyUI initialised in %.1fs", time.perf_counter() - t0)
 
