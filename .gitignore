@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 handover.md
 deps/
+ui-inspo/

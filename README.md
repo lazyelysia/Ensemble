@@ -39,17 +39,23 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 ~/ComfyUI/venv/bin/python -m pip install --target deps PySide6-Essentials
 ```
 
+- Layout: an icon rail on the left switches between **Generate** (Ctrl+1: settings, viewer with a filmstrip of
+  recent images, and a Details / Queue panel) and **Gallery** (Ctrl+2: the output folder as a searchable grid,
+  filterable by txt2img / refined / with LoRAs). The menu button at the bottom of the rail has Open image,
+  the output folder options and Quit. The look (dark, teal accent) lives in `anima_generator/theme.py`.
 - The form starts from the config file (else the workflow JSON). A combo set to `(workflow's)` leaves that
-  setting to the workflow. An unchecked **LoRA chain** keeps the workflow's own LoRA nodes; a checked, empty one
-  removes them (`--no-lora`).
-- **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs. **Cancel** (Esc) interrupts the running
-  job through `Engine.interrupt()` and clears the queue. The progress bar follows the sampler steps.
-- **Upscale each new image** is `--upscale`. **Upscale / refine** on a selected image is `-i`: it reuses the image's
-  prompt, negative and seed, and its model and LoRAs unless "Refine with the image's model and LoRAs" is unchecked.
-- **Load settings** copies a selected image's prompt (with the template stripped), negative, seed, model, LoRAs and,
-  for txt2img images, size, steps and CFG into the form.
-- The history strip shows the output folder, newest first. Drop images onto the window, or use File → Open image,
-  to add others. Double-click the preview to open the file.
+  setting to the workflow. A **LoRA chain** with Override off keeps the workflow's own LoRA nodes; on and empty
+  removes them (`--no-lora`). The reset button next to the panel title restores the config's values.
+- **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
+  A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
+  running job through `Engine.interrupt()` and clears the queue.
+- **Upscale & refine → Each new image** is `--upscale`. **Upscale / refine** on a selected image is `-i`: it reuses
+  the image's prompt, negative and seed, and its model and LoRAs unless "Refine with the image's own model and
+  LoRAs" is unchecked.
+- **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template stripped),
+  negative, seed, model, LoRAs and, for txt2img images, size, steps and CFG into the form.
+- History shows the output folder, newest first. Drop images onto the window, or use Open image, to add others.
+  Double-click an image to open the file; right-click for copy prompt / seed / path.
 - The prompt, negative, seed mode, output folder and window layout are remembered (`~/.config/anima-generator/anima-generator.conf`).
   The other fields are read from the config file on each start.
 - The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the

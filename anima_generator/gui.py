@@ -7,8 +7,12 @@ as in generate.py: ``load_settings`` -> form overrides -> ``resolve_names`` ->
 ``populate`` -> ``Engine.generate`` -> ``pipeline.save_images``.
 
 Form values start from the config file (else the workflow JSON). A combo set to
-"(workflow's)" leaves that setting to the workflow; an unchecked LoRA chain keeps
-the workflow's own LoRA nodes (``Settings.loras = None``).
+"(workflow's)" leaves that setting to the workflow; a LoRA chain with Override off
+keeps the workflow's own LoRA nodes (``Settings.loras = None``).
+
+Layout: an icon rail switches between the Generate page (settings | viewer with a
+filmstrip | details and queue) and the Gallery page (searchable grid | details).
+Both history views share one model; the look lives in ``theme`` and ``widgets``.
 """
 
 from __future__ import annotations
@@ -18,33 +22,41 @@ import dataclasses
 import logging
 import queue
 import random
+import re
 import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import QRegularExpression, QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import (QAction, QDesktopServices, QGuiApplication, QIcon, QImage, QImageReader,
-                           QKeySequence, QPixmap, QRegularExpressionValidator)
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
-                               QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                               QSpinBox, QSplitter, QToolButton, QVBoxLayout, QWidget)
+from PySide6.QtCore import (QItemSelectionModel, QModelIndex, QRegularExpression, QSettings, QSize, Qt, QThread,
+                            QTimer, QUrl, Signal)
+from PySide6.QtGui import (QAction, QDesktopServices, QFont, QGuiApplication, QImage, QImageReader, QKeySequence,
+                           QPixmap, QRegularExpressionValidator, QStandardItem, QStandardItemModel)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
+                               QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox,
+                               QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
+from . import theme
 from .engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, DEFAULT_UPSCALE,
                        PROJECT_DIR, Settings, load_settings, populate, resolve_names)
+from .widgets import (BadgeRole, Card, DetailsPanel, ElidedLabel, HistoryFilter, ImageCanvas, LoraChain,
+                      ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch, ThumbDelegate, ThumbRole, button,
+                      display_name, field, icon_button, is_refined, item_badges, label, no_buttons, parse_parameters, section_label,
+                      set_tone, synced_slider, vline)
+
 from .workflow import is_sampler, load_workflow, sampler_role
 
 APP_NAME = "anima-generator"
 WORKFLOW_DEFAULT = "(workflow's)"
-THUMB = 128
+THUMB = 192          # size thumbnails are loaded at
 HISTORY_LIMIT = 300
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 MAX_SEED = 2**32 - 1
+ASPECTS = (("1:1", 1024, 1024), ("7:9", 896, 1152), ("2:3", 832, 1216), ("16:9", 1344, 768))
 
 
 # ====================================================================== jobs
@@ -87,6 +99,7 @@ class Worker(QThread):
     ready = Signal(dict)            # name lists: models, loras, vaes, upscalers, samplers, schedulers
     start_failed = Signal(str)
     state = Signal(bool, int)       # busy, jobs waiting
+    job_started = Signal(int)       # job id
     status = Signal(str)
     progress = Signal(int, int)     # value, max (max 0: busy indicator)
     image_ready = Signal(str, QImage)
@@ -144,7 +157,7 @@ class Worker(QThread):
                 "vaes": e.list_models("vae"), "upscalers": e.list_models("upscale_models"),
                 "samplers": e.samplers(), "schedulers": e.schedulers(),
             })
-            self.status.emit(f"Ready (ComfyUI started in {time.perf_counter() - t0:.1f} s)")
+            self.status.emit(f"ComfyUI ready · started in {time.perf_counter() - t0:.1f} s")
         except Exception as ex:
             logging.exception("ComfyUI failed to start")
             self.start_failed.emit(f"{type(ex).__name__}: {ex}")
@@ -157,6 +170,7 @@ class Worker(QThread):
                 if job.id < self._cancel_below:
                     continue
                 self._current = job.id
+                self.job_started.emit(job.id)
                 self.state.emit(True, self._queue.qsize())
                 t0 = time.perf_counter()
                 try:
@@ -259,9 +273,9 @@ def pil_to_qimage(img) -> QImage:
 
 
 class ThumbLoader(QThread):
-    """Loads history thumbnails off the GUI thread."""
+    """Loads history thumbnails (and their stored parameters) off the GUI thread."""
 
-    loaded = Signal(str, QImage)
+    loaded = Signal(str, QImage, str)
 
     def __init__(self, paths: List[Path]) -> None:
         super().__init__()
@@ -271,156 +285,45 @@ class ThumbLoader(QThread):
         for p in self.paths:
             if self.isInterruptionRequested():
                 return
-            self.loaded.emit(str(p), load_thumbnail(p))
+            image, params = load_thumbnail(p)
+            self.loaded.emit(str(p), image, params)
 
 
-def load_thumbnail(path: Path) -> QImage:
+def read_params(path: Path) -> str:
+    """The image's A1111 ``parameters`` text ("" if none). PIL reads only the header here;
+    ``QImageReader.text`` would turn the newlines into spaces."""
+    from PIL import Image
+    try:
+        with Image.open(path) as im:
+            text = im.info.get("parameters")
+    except OSError:
+        return ""
+    return text if isinstance(text, str) else ""
+
+
+def load_thumbnail(path: Path):
+    params = read_params(path)
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     size = reader.size()
     if size.isValid():
-        reader.setScaledSize(size.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatio))
-    return reader.read()
-
-
-# ====================================================================== widgets
-class ImageView(QLabel):
-    """Shows one image scaled to fit, keeping its aspect ratio."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.setMinimumSize(240, 240)
-        self._pixmap: Optional[QPixmap] = None
-        self.path: Optional[str] = None
-        self.clear_image()
-
-    def clear_image(self, text: str = "No image yet") -> None:
-        self._pixmap, self.path = None, None
-        self.setPixmap(QPixmap())
-        self.setText(text)
-
-    def set_image(self, image: QImage, path: Optional[str]) -> None:
-        self._pixmap, self.path = QPixmap.fromImage(image), path
-        self._rescale()
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        self._rescale()
-
-    def _rescale(self) -> None:
-        if self._pixmap is None or self._pixmap.isNull():
-            return
-        dpr = self.devicePixelRatioF()
-        pm = self._pixmap.scaled(self.size() * dpr, Qt.AspectRatioMode.KeepAspectRatio,
-                                 Qt.TransformationMode.SmoothTransformation)
-        pm.setDevicePixelRatio(dpr)
-        self.setPixmap(pm)
-
-    def mouseDoubleClickEvent(self, event) -> None:
-        if self.path:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.path))
-
-
-class LoraChain(QGroupBox):
-    """Ordered list of (LoRA, strength) rows. Unchecked = keep the workflow's LoRA nodes."""
-
-    def __init__(self) -> None:
-        super().__init__("LoRA chain")
-        self.setCheckable(True)
-        self.setToolTip("Applied in order. Unchecked: keep the workflow's own LoRA nodes.\n"
-                        "Checked and empty: remove all LoRAs.")
-        self._names: List[str] = []
-        self._rows: List[QWidget] = []
-        outer = QVBoxLayout(self)
-        self._box = QVBoxLayout()
-        self._box.setSpacing(4)
-        outer.addLayout(self._box)
-        self._empty = QLabel("No LoRAs")
-        self._empty.setEnabled(False)
-        self._box.addWidget(self._empty)
-        add = QPushButton("Add LoRA")
-        add.clicked.connect(lambda: self.add_row(self._names[0] if self._names else "", 1.0))
-        outer.addWidget(add, alignment=Qt.AlignmentFlag.AlignLeft)
-
-    def set_names(self, names: List[str]) -> None:
-        self._names = list(names)
-        for row in self._rows:
-            combo: QComboBox = row.combo
-            self._fill(combo, combo.currentData())
-
-    def _fill(self, combo: QComboBox, current: Optional[str]) -> None:
-        combo.blockSignals(True)
-        combo.clear()
-        for n in self._names:
-            combo.addItem(n, n)
-        if current:
-            found = find_installed(current, self._names) if self._names else None
-            idx = combo.findData(found) if found else -1
-            if idx < 0:
-                combo.addItem(f"{current} (not found)", current)
-                idx = combo.count() - 1
-            combo.setCurrentIndex(idx)
-        combo.blockSignals(False)
-
-    def add_row(self, name: str, strength: float) -> None:
-        row = QWidget()
-        lay = QHBoxLayout(row)
-        lay.setContentsMargins(0, 0, 0, 0)
-        row.combo = QComboBox()
-        row.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        row.combo.setMinimumContentsLength(12)
-        row.combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self._fill(row.combo, name)
-        row.strength = QDoubleSpinBox()
-        row.strength.setRange(-5.0, 5.0)
-        row.strength.setSingleStep(0.05)
-        row.strength.setDecimals(2)
-        row.strength.setValue(strength)
-        lay.addWidget(row.combo, 1)
-        lay.addWidget(row.strength)
-        for text, tip, fn in (("▲", "Move up", lambda: self._move(row, -1)),
-                              ("▼", "Move down", lambda: self._move(row, 1)),
-                              ("✕", "Remove", lambda: self._remove(row))):
-            b = QToolButton()
-            b.setText(text)
-            b.setToolTip(tip)
-            b.setAutoRaise(True)
-            b.clicked.connect(fn)
-            lay.addWidget(b)
-        self._rows.append(row)
-        self._box.addWidget(row)
-        self._empty.setVisible(False)
-
-    def _move(self, row: QWidget, delta: int) -> None:
-        i = self._rows.index(row)
-        j = i + delta
-        if 0 <= j < len(self._rows):
-            self._rows[i], self._rows[j] = self._rows[j], self._rows[i]
-            self._box.removeWidget(row)
-            self._box.insertWidget(j + 1, row)  # +1: the "No LoRAs" label is item 0
-
-    def _remove(self, row: QWidget) -> None:
-        self._rows.remove(row)
-        self._box.removeWidget(row)
-        row.deleteLater()
-        self._empty.setVisible(not self._rows)
-
-    def set_chain(self, loras: Optional[List[Tuple[str, float]]]) -> None:
-        for row in list(self._rows):
-            self._remove(row)
-        self.setChecked(loras is not None)
-        for name, strength in loras or []:
-            self.add_row(name, strength)
-
-    def chain(self) -> Optional[List[Tuple[str, float]]]:
-        if not self.isChecked():
-            return None
-        return [(r.combo.currentData(), r.strength.value()) for r in self._rows if r.combo.currentData()]
+        reader.setScaledSize(size.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
+    return reader.read(), params
 
 
 # ====================================================================== window
+class _Resizing(QWidget):
+    """A plain widget that reports its width when resized."""
+
+    def __init__(self, on_resize: Callable[[int], None]) -> None:
+        super().__init__()
+        self._on_resize = on_resize
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._on_resize(event.size().width())
+
+
 class MainWindow(QMainWindow):
     def __init__(self, config: Optional[str], comfy_dir: str, verbose: bool,
                  fast_disk: bool = False) -> None:
@@ -437,12 +340,19 @@ class MainWindow(QMainWindow):
         self.ready = False
         self.busy = False
         self.queued = 0
-        self.last_seed: Optional[int] = None
-        self.items: dict = {}  # path -> QListWidgetItem
+        self.lists: Dict[str, List[str]] = {}
+        self.items: Dict[str, QStandardItem] = {}  # path -> history item
         self.loaders: List[ThumbLoader] = []
+        self.jobs: List[dict] = []                 # queue tab: {id, title, sub, running}
+        self.current_path: Optional[str] = None
+        self._syncing = False
 
+        self.history = QStandardItemModel(self)
+        self.proxy = HistoryFilter(self)
+        self.proxy.setSourceModel(self.history)
+
+        self._build_actions()
         self._build_ui()
-        self._build_menu()
         self._load_form_defaults()
         self._restore()
         self._scan_history()
@@ -452,200 +362,54 @@ class MainWindow(QMainWindow):
         w.ready.connect(self._on_ready)
         w.start_failed.connect(self._on_start_failed)
         w.state.connect(self._on_state)
-        w.status.connect(self.status.setText)
-        w.progress.connect(self._on_progress)
+        w.job_started.connect(self._on_job_started)
+        w.status.connect(self._on_status)
+        w.progress.connect(self.progress_card.set_progress)
         w.image_ready.connect(self._on_image)
         w.warning.connect(lambda m: self.statusBar().showMessage(m, 10000))
         w.error.connect(self._on_error)
-        w.job_finished.connect(lambda m: (self.status.setText(m), self.statusBar().showMessage(m, 5000)))
+        w.job_finished.connect(lambda m: self.statusBar().showMessage(m, 6000))
         w.start()
         if self.config_error:
             QTimer.singleShot(0, lambda: QMessageBox.warning(
                 self, "Config file", f"{self.config_error}\n\nUsing the workflow's settings."))
 
+    # ------------------------------------------------------------------ actions & menu
+    def _build_actions(self) -> None:
+        def act(text: str, fn, keys=()) -> QAction:
+            a = QAction(text, self)
+            a.setShortcuts([QKeySequence(k) for k in keys])
+            a.triggered.connect(fn)
+            self.addAction(a)
+            return a
+
+        open_folder = lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir)))  # noqa: E731
+        self.app_menu = QMenu(self)
+        self.app_menu.addAction(act("Open image…", self.open_image, [QKeySequence.StandardKey.Open]))
+        self.app_menu.addAction(act("Open output folder", open_folder))
+        self.app_menu.addAction(act("Change output folder…", self.choose_out_dir))
+        self.app_menu.addSeparator()
+        self.app_menu.addAction(act("Quit", self.close, [QKeySequence.StandardKey.Quit]))
+        act("Generate", self.generate, ["Ctrl+Return", "Ctrl+Enter"])
+        act("Cancel", self.cancel, ["Escape"])
+        act("Show Generate", lambda: self._show_page(0), ["Ctrl+1"])
+        act("Show Gallery", lambda: self._show_page(1), ["Ctrl+2"])
+
     # ------------------------------------------------------------------ layout
     def _build_ui(self) -> None:
-        form_widget = QWidget()
-        left = QVBoxLayout(form_widget)
-
-        left.addWidget(QLabel("Prompt"))
-        self.prompt = QPlainTextEdit()
-        self.prompt.setPlaceholderText("1girl, silver hair, night city, rain")
-        self.prompt.setMinimumHeight(90)
-        left.addWidget(self.prompt, 2)
-        left.addWidget(QLabel("Negative prompt"))
-        self.negative = QPlainTextEdit()
-        self.negative.setPlaceholderText("Empty: the config's negative template (else the workflow's)")
-        self.negative.setMinimumHeight(50)
-        left.addWidget(self.negative, 1)
-        self.use_template = QCheckBox("Apply prompt templates")
-        tips = []
-        if self.base.pos_template:
-            tips.append(f"Appended to the prompt:\n{self.base.pos_template}")
-        if self.base.neg_template:
-            tips.append(f"Negative when the box is empty:\n{self.base.neg_template}")
-        self.use_template.setToolTip("\n\n".join(tips) or "The config file has no templates.")
-        left.addWidget(self.use_template)
-
-        models = QGroupBox("Model")
-        mf = QFormLayout(models)
-        self.model = self._combo()
-        self.vae = self._combo()
-        mf.addRow("Diffusion model", self.model)
-        mf.addRow("VAE", self.vae)
-        left.addWidget(models)
-
-        self.loras = LoraChain()
-        left.addWidget(self.loras)
-
-        gen = QGroupBox("Generation")
-        gf = QFormLayout(gen)
-        seed_row = QHBoxLayout()
-        self.seed = QLineEdit()
-        self.seed.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,10}")))
-        self.seed.setPlaceholderText("seed")
-        self.random_seed = QCheckBox("Random")
-        self.random_seed.toggled.connect(lambda on: self.seed.setReadOnly(on))
-        seed_row.addWidget(self.seed, 1)
-        seed_row.addWidget(self.random_seed)
-        gf.addRow("Seed", seed_row)
-        self.count = self._spin(1, 100, 1)
-        self.count.setToolTip("Images to generate, with consecutive seeds")
-        gf.addRow("Count", self.count)
-        size_row = QHBoxLayout()
-        self.width_ = self._spin(64, 4096, 16)
-        self.height_ = self._spin(64, 4096, 16)
-        swap = QToolButton()
-        swap.setText("⇄")
-        swap.setToolTip("Swap width and height")
-        swap.clicked.connect(lambda: self._swap_size())
-        size_row.addWidget(self.width_)
-        size_row.addWidget(QLabel("×"))
-        size_row.addWidget(self.height_)
-        size_row.addWidget(swap)
-        gf.addRow("Size", size_row)
-        self.steps = self._spin(1, 200, 1)
-        gf.addRow("Steps", self.steps)
-        self.cfg = self._dspin(0.0, 30.0, 0.5, 1)
-        gf.addRow("CFG", self.cfg)
-        self.sampler = self._combo()
-        self.scheduler = self._combo()
-        gf.addRow("Sampler", self.sampler)
-        gf.addRow("Scheduler", self.scheduler)
-        left.addWidget(gen)
-
-        up = QGroupBox("Upscale / refine")
-        uf = QFormLayout(up)
-        self.upscale = QCheckBox("Upscale each new image")
-        self.upscale.setToolTip("After generating, run the img2img workflow on each result too (both are saved)")
-        uf.addRow(self.upscale)
-        self.upscale_by = self._dspin(1.0, 4.0, 0.05, 2)
-        self.upscale_by.setToolTip("Net scale factor. 1 refines at the same size without the upscale model.")
-        uf.addRow("Scale", self.upscale_by)
-        self.upscale_model = self._combo()
-        uf.addRow("Upscale model", self.upscale_model)
-        self.denoise = self._dspin(0.0, 1.0, 0.05, 2)
-        uf.addRow("Denoise", self.denoise)
-        self.ref_steps = self._spin(1, 200, 1)
-        uf.addRow("Refine steps", self.ref_steps)
-        self.use_image_models = QCheckBox("Refine with the image's model and LoRAs")
-        self.use_image_models.setToolTip("When refining an existing image, use the model and LoRAs stored in it "
-                                         "instead of the ones above")
-        uf.addRow(self.use_image_models)
-        left.addWidget(up)
-        left.addStretch(0)
-
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(form_widget)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        controls = QWidget()
-        cl = QVBoxLayout(controls)
-        cl.setContentsMargins(6, 0, 6, 6)
-        buttons = QHBoxLayout()
-        self.generate_btn = QPushButton("Generate")
-        self.generate_btn.setDefault(True)
-        self.generate_btn.setToolTip("Ctrl+Enter. Jobs queue up while one is running.")
-        self.generate_btn.clicked.connect(self.generate)
-        self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setToolTip("Esc. Stops the running job and clears the queue.")
-        self.cancel_btn.clicked.connect(self.cancel)
-        buttons.addWidget(self.generate_btn, 2)
-        buttons.addWidget(self.cancel_btn, 1)
-        cl.addLayout(buttons)
-        self.progress = QProgressBar()
-        self.progress.setTextVisible(False)
-        self.progress.setRange(0, 1)
-        cl.addWidget(self.progress)
-        self.status = QLabel("Starting…")
-        self.status.setWordWrap(True)
-        cl.addWidget(self.status)
-
-        left_panel = QWidget()
-        lp = QVBoxLayout(left_panel)
-        lp.setContentsMargins(0, 0, 0, 0)
-        lp.addWidget(scroll, 1)
-        lp.addWidget(controls)
-
-        # right side: preview / info / history
-        self.view = ImageView()
-        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.view.customContextMenuRequested.connect(lambda pos: self._image_menu(self.view.mapToGlobal(pos)))
-        self.info = QPlainTextEdit()
-        self.info.setReadOnly(True)
-        self.info.setPlaceholderText("Generation info of the selected image")
-        actions = QHBoxLayout()
-        self.refine_btn = QPushButton("Upscale / refine")
-        self.refine_btn.setToolTip("Upscale and refine the selected image with the settings under "
-                                   "\"Upscale / refine\"")
-        self.refine_btn.clicked.connect(self.refine_selected)
-        self.load_btn = QPushButton("Load settings")
-        self.load_btn.setToolTip("Copy the selected image's prompt, seed, model, LoRAs and size into the form")
-        self.load_btn.clicked.connect(self.load_selected_settings)
-        folder_btn = QPushButton("Open folder")
-        folder_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir))))
-        actions.addWidget(self.refine_btn)
-        actions.addWidget(self.load_btn)
-        actions.addStretch(1)
-        actions.addWidget(folder_btn)
-        info_panel = QWidget()
-        ip = QVBoxLayout(info_panel)
-        ip.setContentsMargins(0, 0, 0, 0)
-        ip.addLayout(actions)
-        ip.addWidget(self.info)
-
-        self.history = QListWidget()
-        self.history.setViewMode(QListWidget.ViewMode.IconMode)
-        self.history.setFlow(QListWidget.Flow.LeftToRight)
-        self.history.setWrapping(False)
-        self.history.setMovement(QListWidget.Movement.Static)
-        self.history.setIconSize(QSize(THUMB, THUMB))
-        self.history.setGridSize(QSize(THUMB + 12, THUMB + 12))
-        self.history.setUniformItemSizes(True)
-        self.history.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.history.setMinimumHeight(THUMB + 30)
-        self.history.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.history.customContextMenuRequested.connect(
-            lambda pos: self._image_menu(self.history.viewport().mapToGlobal(pos)))
-        self.history.currentItemChanged.connect(self._on_select)
-
-        self.right = QSplitter(Qt.Orientation.Vertical)
-        self.right.addWidget(self.view)
-        self.right.addWidget(info_panel)
-        self.right.addWidget(self.history)
-        self.right.setStretchFactor(0, 5)
-        self.right.setStretchFactor(1, 1)
-        self.right.setStretchFactor(2, 0)
-        self.right.setSizes([700, 140, THUMB + 40])
-
-        self.split = QSplitter(Qt.Orientation.Horizontal)
-        self.split.addWidget(left_panel)
-        self.split.addWidget(self.right)
-        self.split.setStretchFactor(1, 1)
-        self.split.setSizes([420, 900])
-        self.setCentralWidget(self.split)
-        self.resize(1360, 900)
+        root = QWidget()
+        root.setObjectName("root")
+        h = QHBoxLayout(root)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self._build_generate_page())
+        self.pages.addWidget(self._build_gallery_page())
+        h.addWidget(self._build_rail())
+        h.addWidget(self.pages, 1)
+        self.setCentralWidget(root)
+        self._build_status_bar()
+        self.resize(1440, 900)
 
         for w in (self.generate_btn, self.model, self.vae, self.sampler, self.scheduler, self.upscale_model,
                   self.loras):
@@ -653,35 +417,575 @@ class MainWindow(QMainWindow):
         self.cancel_btn.setEnabled(False)
         self._update_image_actions()
 
-    def _build_menu(self) -> None:
-        m = self.menuBar().addMenu("&File")
-        for text, key, fn in (("&Open image…", QKeySequence.StandardKey.Open, self.open_image),
-                              ("Open output &folder", None,
-                               lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir)))),
-                              ("&Change output folder…", None, self.choose_out_dir),
-                              (None, None, None),
-                              ("&Quit", QKeySequence.StandardKey.Quit, self.close)):
-            if text is None:
-                m.addSeparator()
-                continue
-            a = QAction(text, self)
-            if key is not None:
-                a.setShortcut(key)
-            a.triggered.connect(fn)
-            m.addAction(a)
-        gen = QAction("Generate", self)
-        gen.setShortcuts([QKeySequence("Ctrl+Return"), QKeySequence("Ctrl+Enter")])
-        gen.triggered.connect(self.generate)
-        cancel = QAction("Cancel", self)
-        cancel.setShortcut(QKeySequence("Escape"))
-        cancel.triggered.connect(self.cancel)
-        self.addActions([gen, cancel])
+    def _build_rail(self) -> QFrame:
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(64)
+        v = QVBoxLayout(rail)
+        v.setContentsMargins(10, 14, 10, 14)
+        v.setSpacing(6)
+        logo = QLabel("A")
+        logo.setObjectName("logo")
+        logo.setFixedSize(36, 36)
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        logo.setFont(theme.font(19, QFont.Weight.Bold, heading=True))
+        logo.setToolTip("Anima Generator")
+        v.addWidget(logo, 0, Qt.AlignmentFlag.AlignHCenter)
+        v.addSpacing(18)
+
+        def rail_button(name: str, tip: str) -> QToolButton:
+            b = QToolButton()
+            b.setIcon(theme.icon(name, theme.TEXT3, on=theme.ACCENT_TEXT, size=20))
+            b.setIconSize(QSize(20, 20))
+            b.setFixedSize(44, 44)
+            b.setToolTip(tip)
+            b.setAccessibleName(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            v.addWidget(b, 0, Qt.AlignmentFlag.AlignHCenter)
+            return b
+
+        self.nav = QButtonGroup(self)
+        for i, (name, tip) in enumerate((("sparkles", "Generate (Ctrl+1)"), ("grid", "Gallery (Ctrl+2)"))):
+            b = rail_button(name, tip)
+            b.setCheckable(True)
+            self.nav.addButton(b, i)
+        self.nav.button(0).setChecked(True)
+        self.nav.idClicked.connect(self._show_page)
+        rail_button("folder", "Open output folder").clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir))))
+        v.addStretch(1)
+        menu_btn = rail_button("sliders", "Menu")
+        menu_btn.setMenu(self.app_menu)
+        menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        return rail
+
+    def _show_page(self, i: int) -> None:
+        self.pages.setCurrentIndex(i)
+        self.nav.button(i).setChecked(True)
+        if i == 1 and self.current_path:
+            self._set_current(self.current_path)  # scroll the grid to it
+
+    def _build_status_bar(self) -> None:
+        sb = self.statusBar()
+        sb.setSizeGripEnabled(False)
+        self.engine_label = QLabel()
+        self.engine_label.setFont(theme.font(11))
+        sb.addWidget(self.engine_label)
+        self.dir_label = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
+        self.dir_label.setFont(theme.font(11, mono=True))
+        self.dir_label.setMaximumWidth(460)
+        self.count_label = label("", 11)
+        sb.addPermanentWidget(self.dir_label)
+        sb.addPermanentWidget(self.count_label)
+        self._set_engine("Starting ComfyUI…", theme.AMBER)
+        self._update_counts()
+
+    def _set_engine(self, text: str, color: str) -> None:
+        self.engine_label.setText(f"<span style='color:{color}'>●</span>&nbsp; {text}")
+
+    # ---------------------------------------------------------- generate page
+    def _build_generate_page(self) -> QWidget:
+        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self._build_settings_panel())
+        self.split.addWidget(self._build_viewer())
+        self.split.addWidget(self._build_side_panel())
+        self.split.setStretchFactor(0, 0)
+        self.split.setStretchFactor(1, 1)
+        self.split.setStretchFactor(2, 0)
+        self.split.setSizes([370, 760, 310])
+        return self.split
+
+    def _build_settings_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel.setMinimumWidth(320)
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        header = QHBoxLayout()
+        header.setContentsMargins(18, 16, 12, 12)
+        titles = QVBoxLayout()
+        titles.setSpacing(2)
+        titles.addWidget(label("Generate", 20, weight=QFont.Weight.DemiBold, heading=True))
+        wf_name = Path(self.base.workflow or DEFAULT_TXT2IMG_WORKFLOW).name
+        cfg_name = Path(self.base.source).name if self.base.source else "no config file"
+        titles.addWidget(label(f"{wf_name} · {cfg_name}", 11, "muted", mono=True))
+        header.addLayout(titles, 1)
+        reset = icon_button("reset", "Reset the settings to the config's values (keeps the prompt)")
+        reset.clicked.connect(self.reset_form)
+        header.addWidget(reset, 0, Qt.AlignmentFlag.AlignTop)
+        v.addLayout(header)
+
+        form = QWidget()
+        form.setObjectName("form")
+        f = QVBoxLayout(form)
+        f.setContentsMargins(14, 0, 14, 14)
+        f.setSpacing(12)
+        f.addWidget(self._prompt_card())
+        f.addWidget(self._model_card())
+        self.loras = LoraChain()
+        f.addWidget(self.loras)
+        f.addWidget(self._image_card())
+        f.addWidget(self._sampling_card())
+        f.addWidget(self._upscale_card())
+        f.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(form)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        v.addWidget(scroll, 1)
+
+        footer = QFrame()
+        footer.setObjectName("panelFooter")
+        fl = QHBoxLayout(footer)
+        fl.setContentsMargins(14, 14, 14, 14)
+        fl.setSpacing(8)
+        self.generate_btn = button("Generate", "sparkles", "primary", icon_color=theme.ON_ACCENT)
+        self.generate_btn.setIconSize(QSize(18, 18))
+        self.generate_btn.setFont(theme.font(15, QFont.Weight.Bold, heading=True))
+        self.generate_btn.setFixedHeight(48)
+        self.generate_btn.setToolTip("Ctrl+Enter. Jobs queue up while one is running.")
+        self.generate_btn.clicked.connect(self.generate)
+        stepper = Stepper(1, 100)
+        self.count = stepper.spin
+        self.count.setToolTip("Images to generate, with consecutive seeds")
+        fl.addWidget(self.generate_btn, 1)
+        fl.addWidget(stepper)
+        v.addWidget(footer)
+        return panel
+
+    def _prompt_card(self) -> Card:
+        self.use_template = Switch("Templates")
+        tips = []
+        if self.base.pos_template:
+            tips.append(f"Appended to the prompt:\n{self.base.pos_template}")
+        if self.base.neg_template:
+            tips.append(f"Negative when the box is empty:\n{self.base.neg_template}")
+        self.use_template.setToolTip("\n\n".join(tips) or "The config file has no templates.")
+        card = Card("Prompt", self.use_template)
+        self.prompt = QPlainTextEdit()
+        self.prompt.setPlaceholderText("1girl, silver hair, night city, rain")
+        self.prompt.setFixedHeight(118)
+        self.prompt.setAccessibleName("Prompt")
+        card.lay.addWidget(self.prompt)
+
+        self.template_hint = QFrame()
+        self.template_hint.setObjectName("templateHint")
+        th = QHBoxLayout(self.template_hint)
+        th.setContentsMargins(10, 8, 10, 8)
+        th.setSpacing(8)
+        plus = QLabel()
+        plus.setPixmap(theme.pixmap("plus", theme.ACCENT_TEXT, 14, 2))
+        plus.setAlignment(Qt.AlignmentFlag.AlignTop)
+        t = (self.base.pos_template or "").strip()
+        hint = label(t if len(t) <= 110 else t[:110].rstrip() + "…", 12, "secondary", wrap=True)
+        hint.setToolTip(t)
+        th.addWidget(plus)
+        th.addWidget(hint, 1)
+        card.lay.addWidget(self.template_hint)
+        self.use_template.toggled.connect(
+            lambda on: self.template_hint.setVisible(on and bool(self.base.pos_template)))
+
+        neg_label = section_label("Negative prompt")
+        card.lay.addSpacing(2)
+        card.lay.addWidget(neg_label)
+        self.negative = QPlainTextEdit()
+        self.negative.setPlaceholderText("Empty: the config's negative template (else the workflow's)")
+        self.negative.setFixedHeight(64)
+        self.negative.setAccessibleName("Negative prompt")
+        card.lay.addWidget(self.negative)
+        return card
+
+    def _model_card(self) -> Card:
+        card = Card("Model")
+        self.model = self._combo()
+        self.vae = self._combo()
+        card.lay.addWidget(field("Diffusion model", self.model))
+        card.lay.addWidget(field("VAE", self.vae))
+        return card
+
+    def _image_card(self) -> Card:
+        self.size_label = label("", 11, "muted", mono=True)
+        card = Card("Image", self.size_label)
+        presets = QGridLayout()
+        presets.setSpacing(6)
+        self.aspects = QButtonGroup(self)
+        self.aspects.setExclusive(False)
+        for i, (name, w, h) in enumerate(ASPECTS):
+            b = QToolButton()
+            b.setProperty("variant", "aspect")
+            b.setCheckable(True)
+            b.setText(name)
+            b.setIcon(theme.aspect_icon(w, h))
+            b.setIconSize(QSize(20, 20))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            b.setFixedHeight(54)
+            b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            b.setToolTip(f"{w} × {h}")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, w=w, h=h: self._set_size(w, h))
+            self.aspects.addButton(b, i)
+            presets.addWidget(b, 0, i)
+        card.lay.addLayout(presets)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.width_ = self._spin(64, 4096, 16)
+        self.height_ = self._spin(64, 4096, 16)
+        swap = icon_button("swap", "Swap width and height", outlined=True, icon_size=16)
+        swap.clicked.connect(self._swap_size)
+        row.addWidget(field("Width", self.width_), 1)
+        row.addWidget(swap, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(field("Height", self.height_), 1)
+        card.lay.addLayout(row)
+        self.width_.valueChanged.connect(self._size_changed)
+        self.height_.valueChanged.connect(self._size_changed)
+        return card
+
+    def _sampling_card(self) -> Card:
+        card = Card("Sampling")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(10)
+        self.steps = self._spin(1, 200, 1)
+        self.cfg = self._dspin(0.0, 30.0, 0.5, 1)
+        self.sampler = self._combo(mono=True)
+        self.scheduler = self._combo(mono=True)
+        grid.addWidget(field("Steps", self.steps), 0, 0)
+        grid.addWidget(field("CFG", self.cfg), 0, 1)
+        grid.addWidget(field("Sampler", self.sampler), 1, 0)
+        grid.addWidget(field("Scheduler", self.scheduler), 1, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        card.lay.addLayout(grid)
+
+        self.random_seed = Switch("Random")
+        self.random_seed.setToolTip("A new random seed for each Generate")
+        seed_row = QWidget()
+        sr = QHBoxLayout(seed_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(8)
+        self.seed = QLineEdit()
+        self.seed.setValidator(QRegularExpressionValidator(QRegularExpression(r"\d{0,10}")))
+        self.seed.setPlaceholderText("seed")
+        self.seed.setFont(theme.font(13, mono=True))
+        self.random_seed.toggled.connect(self._seed_mode)
+        dice = icon_button("dice", "Roll a seed and keep it", outlined=True)
+        dice.clicked.connect(self._roll_seed)
+        sr.addWidget(self.seed, 1)
+        sr.addWidget(dice)
+        card.lay.addWidget(field("Seed", seed_row, self.random_seed))
+        return card
+
+    def _upscale_card(self) -> Card:
+        self.upscale = Switch("Each new image")
+        self.upscale.setToolTip("After generating, run the img2img workflow on each result too (both are saved)")
+        card = Card("Upscale & refine", self.upscale)
+        grid = QGridLayout()
+        grid.setSpacing(10)
+        self.upscale_by = self._dspin(1.0, 4.0, 0.05, 2)
+        self.upscale_by.setSuffix("×")
+        self.upscale_by.setToolTip("Net scale factor. 1 refines at the same size without the upscale model.")
+        self.ref_steps = self._spin(1, 200, 1)
+        grid.addWidget(field("Scale", self.upscale_by), 0, 0)
+        grid.addWidget(field("Refine steps", self.ref_steps), 0, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        card.lay.addLayout(grid)
+        self.upscale_model = self._combo(mono=True)
+        card.lay.addWidget(field("Upscale model", self.upscale_model))
+
+        self.denoise = self._dspin(0.0, 1.0, 0.05, 2)
+        self.denoise.setFixedWidth(64)
+        self.denoise.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        den_row = QWidget()
+        dr = QHBoxLayout(den_row)
+        dr.setContentsMargins(0, 0, 0, 0)
+        dr.setSpacing(10)
+        slider = synced_slider(self.denoise, 0.0, 1.0)
+        slider.setAccessibleName("Denoise")
+        dr.addWidget(slider, 1)
+        dr.addWidget(self.denoise)
+        card.lay.addWidget(field("Denoise", den_row))
+
+        self.use_image_models = QCheckBox("Refine with the image's own model and LoRAs")
+        self.use_image_models.setFont(theme.font(12))
+        self.use_image_models.setToolTip("When refining an existing image, use the model and LoRAs stored in it "
+                                         "instead of the ones above")
+        card.lay.addWidget(self.use_image_models)
+        return card
+
+    def _build_viewer(self) -> QWidget:
+        col = _Resizing(self._viewer_resized)
+        v = QVBoxLayout(col)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+
+        bar = QFrame()
+        bar.setObjectName("toolbar")
+        th = QHBoxLayout(bar)
+        th.setContentsMargins(16, 10, 12, 10)
+        th.setSpacing(8)
+        self.file_label = ElidedLabel("")
+        self.file_label.setFont(theme.font(13, mono=True))
+        set_tone(self.file_label, "strong")
+        self.kind_chip = label("", 11, weight=QFont.Weight.DemiBold)
+        self.kind_chip.setObjectName("chip")
+        self.kind_chip.hide()
+        th.addWidget(self.file_label, 1)
+        th.addWidget(self.kind_chip)
+        th.addSpacing(6)
+        self.open_btn = icon_button("maximize", "Open full size")
+        self.open_btn.clicked.connect(self._open_current)
+        self.copy_img_btn = icon_button("copy", "Copy image")
+        self.copy_img_btn.clicked.connect(self._copy_image)
+        self.reveal_btn = icon_button("folder", "Show in folder")
+        self.reveal_btn.clicked.connect(self._reveal_current)
+        for b in (self.open_btn, self.copy_img_btn, self.reveal_btn):
+            th.addWidget(b)
+        th.addSpacing(4)
+        th.addWidget(vline())
+        th.addSpacing(4)
+        self.load_btn = button("Load settings", "load")
+        self.load_btn.setToolTip("Copy the selected image's prompt, seed, model, LoRAs and size into the form")
+        self.load_btn.clicked.connect(self.load_selected_settings)
+        self.refine_btn = button("Upscale / refine", "upscale", "accent", icon_color=theme.ACCENT_TEXT)
+        self.refine_btn.setToolTip("Upscale and refine the selected image with the settings under "
+                                   "\"Upscale & refine\"")
+        self.refine_btn.clicked.connect(self.refine_selected)
+        th.addWidget(self.load_btn)
+        th.addWidget(self.refine_btn)
+        self._compact = False
+        v.addWidget(bar)
+
+        self.view = ImageCanvas(dots=True)
+        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.view.customContextMenuRequested.connect(lambda pos: self._image_menu(self.view.mapToGlobal(pos)))
+        self.progress_card = ProgressCard()
+        self.view.set_overlay(self.progress_card)
+        self.progress_card.hide()
+        self.cancel_btn = self.progress_card.cancel_btn
+        self.cancel_btn.clicked.connect(self.cancel)
+        v.addWidget(self.view, 1)
+
+        strip_bar = QFrame()
+        strip_bar.setObjectName("filmstripBar")
+        strip_bar.setFixedHeight(118)
+        sl = QHBoxLayout(strip_bar)
+        sl.setContentsMargins(10, 8, 10, 4)
+        self.strip = self._history_view(QSize(96, 96), badges=False, name="filmstrip")
+        self.strip.setModel(self.history)
+        self.strip.setFlow(QListView.Flow.LeftToRight)
+        self.strip.setWrapping(False)
+        self.strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.strip.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.strip.selectionModel().currentChanged.connect(lambda cur, _prev: self._on_view_current(cur))
+        sl.addWidget(self.strip)
+        v.addWidget(strip_bar)
+        return col
+
+    def _viewer_resized(self, width: int) -> None:
+        """Below 600 px the toolbar's text buttons show only their icons, so nothing is cut off."""
+        compact = width < 600
+        if compact != self._compact:
+            self._compact = compact
+            for b, text in ((self.load_btn, "Load settings"), (self.refine_btn, "Upscale / refine")):
+                b.setText("" if compact else text)
+                b.setAccessibleName(text)
+            self.kind_chip.setVisible(not compact and bool(self.kind_chip.text()))
+
+    def _history_view(self, size: QSize, badges: bool, name: str) -> QListView:
+        lv = QListView()
+        lv.setObjectName(name)
+        lv.setItemDelegate(ThumbDelegate(size, badges, lv))
+        lv.setUniformItemSizes(True)
+        lv.setMovement(QListView.Movement.Static)
+        lv.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        lv.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        lv.setMouseTracking(True)
+        lv.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        lv.customContextMenuRequested.connect(lambda pos: self._view_menu(lv, pos))
+        lv.doubleClicked.connect(lambda _idx: self._open_current())
+        return lv
+
+    def _build_side_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel.setMinimumWidth(270)
+        v = QVBoxLayout(panel)
+        v.setContentsMargins(0, 4, 0, 0)
+        self.side_tabs = QTabWidget()
+        self.side_tabs.setDocumentMode(True)
+        self.details = DetailsPanel()
+        self.details.copy_prompt.connect(lambda: self._copy_info("positive"))
+        self.side_tabs.addTab(self._scrolled(self.details), "Details")
+        queue_page = QWidget()
+        queue_page.setObjectName("form")
+        self.queue_box = QVBoxLayout(queue_page)
+        self.queue_box.setContentsMargins(14, 16, 14, 16)
+        self.queue_box.setSpacing(8)
+        self.queue_empty = label("Nothing queued. Jobs you start while one is running wait here.", 12, "muted",
+                                 wrap=True)
+        self.queue_box.addWidget(self.queue_empty)
+        self.queue_box.addStretch(1)
+        self.side_tabs.addTab(self._scrolled(queue_page, margins=False), "Queue")
+        v.addWidget(self.side_tabs)
+        return panel
 
     @staticmethod
-    def _combo() -> QComboBox:
+    def _scrolled(w: QWidget, margins: bool = True) -> QScrollArea:
+        if margins:
+            holder = QWidget()
+            holder.setObjectName("form")
+            hl = QVBoxLayout(holder)
+            hl.setContentsMargins(14, 16, 14, 16)
+            hl.addWidget(w)
+            w = holder
+        else:
+            w.setObjectName("form")
+        s = QScrollArea()
+        s.setWidgetResizable(True)
+        s.setFrameShape(QFrame.Shape.NoFrame)
+        s.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        s.setWidget(w)
+        return s
+
+    # ---------------------------------------------------------- gallery page
+    def _build_gallery_page(self) -> QWidget:
+        page = QWidget()
+        h = QHBoxLayout(page)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(0)
+
+        main = QWidget()
+        mv = QVBoxLayout(main)
+        mv.setContentsMargins(0, 0, 0, 0)
+        mv.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("galleryHeader")
+        hv = QVBoxLayout(header)
+        hv.setContentsMargins(28, 22, 28, 16)
+        hv.setSpacing(16)
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        titles = QVBoxLayout()
+        titles.setSpacing(4)
+        titles.addWidget(label("Gallery", 30, weight=QFont.Weight.DemiBold, heading=True))
+        self.gallery_sub = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
+        self.gallery_sub.setFont(theme.font(13))
+        set_tone(self.gallery_sub, "label")
+        titles.addWidget(self.gallery_sub)
+        top.addLayout(titles, 1)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search prompts, seeds, models")
+        self.search.addAction(theme.icon("search", theme.TEXT3, size=16), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.setClearButtonEnabled(True)
+        self.search.setFixedWidth(300)
+        self.search.setAccessibleName("Search prompts")
+        self.search.textChanged.connect(self.proxy.set_query)
+        open_btn = button("Open image…", "folder")
+        open_btn.clicked.connect(self.open_image)
+        top.addWidget(self.search, 0, Qt.AlignmentFlag.AlignBottom)
+        top.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        hv.addLayout(top)
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.filters = QButtonGroup(self)
+        for i, text in enumerate(("All", "txt2img", "Refined", "With LoRAs")):
+            b = button(text, variant="chip")
+            b.setCheckable(True)
+            self.filters.addButton(b, i)
+            chips.addWidget(b)
+        self.filters.button(0).setChecked(True)
+        self.filters.idClicked.connect(self.proxy.set_mode)
+        chips.addStretch(1)
+        hv.addLayout(chips)
+        mv.addWidget(header)
+
+        self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery")
+        self.gallery.setModel(self.proxy)
+        self.gallery.setViewMode(QListView.ViewMode.IconMode)
+        self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
+        self.gallery.setWrapping(True)
+        self.gallery.setSpacing(4)
+        self.gallery.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.gallery.selectionModel().currentChanged.connect(
+            lambda cur, _prev: self._on_view_current(self.proxy.mapToSource(cur)))
+        grid_holder = QWidget()
+        gh = QVBoxLayout(grid_holder)
+        gh.setContentsMargins(20, 14, 12, 12)
+        gh.addWidget(self.gallery)
+        mv.addWidget(grid_holder, 1)
+        h.addWidget(main, 1)
+
+        drawer = QFrame()
+        drawer.setObjectName("panel")
+        drawer.setFixedWidth(360)
+        dv = QVBoxLayout(drawer)
+        dv.setContentsMargins(0, 0, 0, 0)
+        dv.setSpacing(0)
+        dh = QFrame()
+        dh.setObjectName("drawerHeader")
+        dhl = QHBoxLayout(dh)
+        dhl.setContentsMargins(16, 14, 16, 14)
+        self.g_file = ElidedLabel("")
+        self.g_file.setFont(theme.font(12, mono=True))
+        set_tone(self.g_file, "strong")
+        dhl.addWidget(self.g_file)
+        dv.addWidget(dh)
+
+        body = QWidget()
+        bv = QVBoxLayout(body)
+        bv.setContentsMargins(0, 0, 0, 0)
+        bv.setSpacing(16)
+        self.g_view = ImageCanvas(dots=False, placeholder="No image selected")
+        self.g_view.setFixedHeight(360)
+        self.g_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.g_view.customContextMenuRequested.connect(lambda pos: self._image_menu(self.g_view.mapToGlobal(pos)))
+        bv.addWidget(self.g_view)
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.g_use_btn = button("Use settings", "load", "primary", icon_color=theme.ON_ACCENT)
+        self.g_use_btn.setToolTip("Load this image's settings into the form and go to Generate")
+        self.g_use_btn.clicked.connect(lambda: (self.load_selected_settings(), self._show_page(0)))
+        self.g_refine_btn = button("Upscale", "upscale", "accent", icon_color=theme.ACCENT_TEXT)
+        self.g_refine_btn.setToolTip(self.refine_btn.toolTip())
+        self.g_refine_btn.clicked.connect(self.refine_selected)
+        actions.addWidget(self.g_use_btn, 1)
+        actions.addWidget(self.g_refine_btn, 1)
+        bv.addLayout(actions)
+        self.g_details = DetailsPanel()
+        self.g_details.copy_prompt.connect(lambda: self._copy_info("positive"))
+        bv.addWidget(self.g_details)
+        more = QHBoxLayout()
+        more.setSpacing(8)
+        copy_seed = button("Copy seed", "copy")
+        copy_seed.clicked.connect(lambda: self._copy_info("seed"))
+        copy_path = button("Copy path", "copy")
+        copy_path.clicked.connect(lambda: self.current_path and QGuiApplication.clipboard().setText(self.current_path))
+        reveal = icon_button("folder", "Show in folder", outlined=True)
+        reveal.clicked.connect(self._reveal_current)
+        more.addWidget(copy_seed, 1)
+        more.addWidget(copy_path, 1)
+        more.addWidget(reveal)
+        bv.addLayout(more)
+        bv.addStretch(1)
+        dv.addWidget(self._scrolled(body), 1)
+        h.addWidget(drawer)
+        return page
+
+    # ------------------------------------------------------------------ small factories
+    @staticmethod
+    def _combo(mono: bool = False) -> QComboBox:
         c = QComboBox()
         c.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        c.setMinimumContentsLength(14)
+        c.setMinimumContentsLength(8)
+        c.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        if mono:
+            c.setFont(theme.font(12, mono=True))
         return c
 
     @staticmethod
@@ -689,6 +993,7 @@ class MainWindow(QMainWindow):
         s = QSpinBox()
         s.setRange(lo, hi)
         s.setSingleStep(step)
+        no_buttons(s)
         return s
 
     @staticmethod
@@ -697,12 +1002,31 @@ class MainWindow(QMainWindow):
         s.setRange(lo, hi)
         s.setSingleStep(step)
         s.setDecimals(decimals)
+        no_buttons(s)
         return s
 
+    def _set_size(self, w: int, h: int) -> None:
+        self.width_.setValue(w)
+        self.height_.setValue(h)
+        self._size_changed()
+
     def _swap_size(self) -> None:
+        self._set_size(self.height_.value(), self.width_.value())
+
+    def _size_changed(self) -> None:
         w, h = self.width_.value(), self.height_.value()
-        self.width_.setValue(h)
-        self.height_.setValue(w)
+        self.size_label.setText(f"{w} × {h}")
+        for i, (_, aw, ah) in enumerate(ASPECTS):
+            self.aspects.button(i).setChecked((w, h) == (aw, ah))
+
+    def _seed_mode(self, random_on: bool) -> None:
+        self.seed.setReadOnly(random_on)
+        self.seed.style().unpolish(self.seed)
+        self.seed.style().polish(self.seed)
+
+    def _roll_seed(self) -> None:
+        self.random_seed.setChecked(False)
+        self.seed.setText(str(random.randint(0, MAX_SEED)))
 
     # ------------------------------------------------------------------ form <-> settings
     def _load_form_defaults(self) -> None:
@@ -714,15 +1038,26 @@ class MainWindow(QMainWindow):
         pick = lambda v, k, d: v if v is not None else wf_vals.get(k, d)  # noqa: E731
         self.width_.setValue(pick(b.width, "width", 1024))
         self.height_.setValue(pick(b.height, "height", 1024))
+        self._size_changed()
         self.steps.setValue(pick(b.steps, "steps", 20))
         self.cfg.setValue(pick(b.cfg, "cfg", 1.0))
         self.upscale_by.setValue(b.upscale_by if b.upscale_by is not None else DEFAULT_UPSCALE)
         self.denoise.setValue(pick(b.denoise, "denoise", 0.4))
         self.ref_steps.setValue(pick(b.ref_steps, "ref_steps", 12))
         self.use_template.setChecked(True)
+        self.template_hint.setVisible(bool(b.pos_template))
         self.random_seed.setChecked(True)
+        self._seed_mode(True)
         self.use_image_models.setChecked(True)
         self.loras.set_chain(b.loras)
+
+    def reset_form(self) -> None:
+        """Back to the config's values; the prompt, negative and seed are kept."""
+        self._load_form_defaults()
+        if self.ready:
+            self._fill_combos()
+            self.loras.set_names(self.lists["loras"])
+        self.statusBar().showMessage("Settings reset to the config's values", 4000)
 
     def _settings(self) -> Settings:
         """The form as Settings. Every field the form shows is set explicitly, so a combo on
@@ -754,7 +1089,8 @@ class MainWindow(QMainWindow):
         combo.clear()
         combo.addItem(WORKFLOW_DEFAULT, None)
         for n in names:
-            combo.addItem(n, n)
+            combo.addItem(display_name(n), n)
+            combo.setItemData(combo.count() - 1, n, Qt.ItemDataRole.ToolTipRole)
         if current:
             found = find_installed(current, names)
             idx = combo.findData(found) if found else -1
@@ -763,31 +1099,43 @@ class MainWindow(QMainWindow):
                 idx = combo.count() - 1
             combo.setCurrentIndex(idx)
 
+    def _fill_combos(self) -> None:
+        b, lists = self.base, self.lists
+        self._fill_combo(self.model, lists["models"], b.diffusion_model)
+        self._fill_combo(self.vae, lists["vaes"], b.vae)
+        self._fill_combo(self.sampler, lists["samplers"], b.sampler)
+        self._fill_combo(self.scheduler, lists["schedulers"], b.scheduler)
+        self._fill_combo(self.upscale_model, lists["upscalers"], b.upscale_model)
+
     # ------------------------------------------------------------------ actions
     def generate(self) -> None:
         if not self.ready:
             return
+        seed, count = self._next_seed(), self.count.value()
         job = GenerateJob(self._settings(), self.prompt.toPlainText().strip(), self._negative(),
-                          self._next_seed(), self.count.value(), self.use_template.isChecked(),
-                          self.upscale.isChecked(), self.out_dir)
+                          seed, count, self.use_template.isChecked(), self.upscale.isChecked(), self.out_dir)
         self.worker.submit(job)
+        seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
+        title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
+        self._track(job.id, title, f"{seeds} · {self.width_.value()}×{self.height_.value()}")
 
     def refine_selected(self) -> None:
-        path = self._selected_path()
+        path = self.current_path
         if not self.ready or not path:
             return
         job = RefineJob(Path(path), self._settings(), self.prompt.toPlainText().strip(), self._negative(),
                         self._next_seed(), self.use_template.isChecked(), self.use_image_models.isChecked(),
                         self.out_dir)
         self.worker.submit(job)
+        self._track(job.id, "Upscale / refine", Path(path).name)
 
     def cancel(self) -> None:
         if self.busy or self.queued:
             self.worker.cancel()
-            self.status.setText("Cancelling…")
+            self.progress_card.set_status("Cancelling…")
 
     def load_selected_settings(self) -> None:
-        path = self._selected_path()
+        path = self.current_path
         if not path:
             return
         try:
@@ -817,8 +1165,7 @@ class MainWindow(QMainWindow):
             self.loras.set_chain(src.loras)
         extra = _base_pass_values(src.image)
         if extra.get("size"):
-            self.width_.setValue(extra["size"][0])
-            self.height_.setValue(extra["size"][1])
+            self._set_size(*extra["size"])
         if extra.get("steps"):
             self.steps.setValue(extra["steps"])
         if extra.get("cfg") is not None:
@@ -835,16 +1182,27 @@ class MainWindow(QMainWindow):
         if d:
             self.out_dir = Path(d)
             self.qs.setValue("out_dir", d)
+            self._update_counts()
             self.statusBar().showMessage(f"Saving to {d}", 5000)
+
+    def _open_current(self) -> None:
+        if self.current_path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(self.current_path))
+
+    def _reveal_current(self) -> None:
+        folder = Path(self.current_path).parent if self.current_path else self.out_dir
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def _copy_image(self) -> None:
+        pm = self.view.pixmap()
+        if pm is not None:
+            QGuiApplication.clipboard().setPixmap(pm)
+            self.statusBar().showMessage("Image copied", 3000)
 
     # ------------------------------------------------------------------ worker signals
     def _on_ready(self, lists: dict) -> None:
-        b = self.base
-        self._fill_combo(self.model, lists["models"], b.diffusion_model)
-        self._fill_combo(self.vae, lists["vaes"], b.vae)
-        self._fill_combo(self.sampler, lists["samplers"], b.sampler)
-        self._fill_combo(self.scheduler, lists["schedulers"], b.scheduler)
-        self._fill_combo(self.upscale_model, lists["upscalers"], b.upscale_model)
+        self.lists = lists
+        self._fill_combos()
         self.loras.set_names(lists["loras"])
         self.ready = True
         for w in (self.model, self.vae, self.sampler, self.scheduler, self.upscale_model, self.loras):
@@ -852,27 +1210,79 @@ class MainWindow(QMainWindow):
         self._on_state(False, 0)
 
     def _on_start_failed(self, msg: str) -> None:
-        self.status.setText("ComfyUI failed to start")
+        self._set_engine("ComfyUI failed to start", theme.RED)
         QMessageBox.critical(self, "ComfyUI failed to start", msg)
+
+    def _on_status(self, text: str) -> None:
+        if self.busy:
+            # the step count is shown separately on the card
+            self.progress_card.set_status(re.sub(r"\s*\d+/\d+$", "", text))
+        else:
+            self._set_engine(text, theme.GREEN if self.ready else theme.AMBER)
 
     def _on_state(self, busy: bool, queued: int) -> None:
         self.busy, self.queued = busy, queued
         self.generate_btn.setEnabled(self.ready)
-        self.generate_btn.setText(f"Generate ({queued} queued)" if queued else "Generate")
-        self.cancel_btn.setEnabled(busy or queued > 0)
+        self.generate_btn.setText(f"Generate · {queued} queued" if queued else "Generate")
+        active = busy or queued > 0
+        self.cancel_btn.setEnabled(active)
+        if active and self.progress_card.isHidden():
+            self.progress_card.set_status("Waiting…")
+            self.progress_card.set_progress(0, 0)
+        self.progress_card.setVisible(active)
+        self.progress_card.set_queued(queued)
+        self.view._place_overlay()
+        # queue tab: queued entries are gone when nothing waits, the running one when idle
+        self.jobs = [j for j in self.jobs if (j["running"] and busy) or (not j["running"] and queued)]
+        self._refresh_queue()
         self._update_image_actions()
 
-    def _on_progress(self, value: int, maximum: int) -> None:
-        self.progress.setRange(0, maximum)
-        self.progress.setValue(value)
+    def _on_job_started(self, job_id: int) -> None:
+        self.jobs = [j for j in self.jobs if j["id"] >= job_id]
+        for j in self.jobs:
+            j["running"] = j["id"] == job_id
+        self._refresh_queue()
+
+    def _track(self, job_id: int, title: str, sub: str) -> None:
+        if not any(j["id"] == job_id for j in self.jobs):
+            self.jobs.append({"id": job_id, "title": title, "sub": sub, "running": False})
+        self._refresh_queue()
+
+    def _refresh_queue(self) -> None:
+        while self.queue_box.count() > 2:  # keep the empty label and the stretch
+            item = self.queue_box.takeAt(1)
+            if item.widget():
+                item.widget().deleteLater()
+        for i, j in enumerate(self.jobs):
+            row = QFrame()
+            row.setObjectName("queueRow")
+            h = QHBoxLayout(row)
+            h.setContentsMargins(12, 10, 12, 10)
+            h.setSpacing(10)
+            dot = QLabel()
+            dot.setFixedSize(8, 8)
+            dot.setStyleSheet(f"background: {theme.ACCENT if j['running'] else theme.AMBER}; border-radius: 4px;")
+            text = QVBoxLayout()
+            text.setSpacing(2)
+            text.addWidget(label(("Running · " if j["running"] else "") + j["title"], 12, "strong",
+                                 QFont.Weight.DemiBold))
+            sub = ElidedLabel(j["sub"])
+            sub.setFont(theme.font(11, mono=True))
+            set_tone(sub, "label")
+            text.addWidget(sub)
+            h.addWidget(dot, 0, Qt.AlignmentFlag.AlignVCenter)
+            h.addLayout(text, 1)
+            self.queue_box.insertWidget(1 + i, row)
+        self.queue_empty.setVisible(not self.jobs)
+        n = len(self.jobs)
+        self.side_tabs.setTabText(1, f"Queue  {n}" if n else "Queue")
 
     def _on_image(self, path: str, image: QImage) -> None:
-        thumb = image.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatio,
+        thumb = image.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                              Qt.TransformationMode.SmoothTransformation)
-        item = self._add_item(Path(path), front=True)
-        item.setIcon(QIcon(QPixmap.fromImage(thumb)))
-        self.history.setCurrentItem(item)
-        self.history.scrollToItem(item)
+        item = self._add_item(Path(path), front=True, params=read_params(Path(path)))
+        item.setData(QPixmap.fromImage(thumb), ThumbRole)
+        self._set_current(path)
 
     def _on_error(self, message: str, details: str) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "Generation failed", message, parent=self)
@@ -890,7 +1300,7 @@ class MainWindow(QMainWindow):
             self._add_item(p)
         self._load_thumbs(files)
         if files:
-            self.history.setCurrentRow(0)
+            self._set_current(str(files[0]))
 
     def _load_thumbs(self, paths: List[Path]) -> None:
         if not paths:
@@ -901,29 +1311,43 @@ class MainWindow(QMainWindow):
         self.loaders.append(loader)
         loader.start()
 
-    def _on_thumb(self, path: str, image: QImage) -> None:
+    def _on_thumb(self, path: str, image: QImage, params: str) -> None:
         item = self.items.get(path)
-        if item is not None and not image.isNull():
-            item.setIcon(QIcon(QPixmap.fromImage(image)))
+        if item is None:
+            return
+        self._set_params(item, params)
+        if not image.isNull():
+            item.setData(QPixmap.fromImage(image), ThumbRole)
 
-    def _add_item(self, path: Path, front: bool = False) -> QListWidgetItem:
+    def _set_params(self, item: QStandardItem, params: str) -> None:
+        path = item.data(PathRole)
+        seed, badge = item_badges(path, params)
+        item.setData(params, ParamsRole)
+        item.setData(seed, SeedRole)
+        item.setData(badge, BadgeRole)
+        first = params.strip().split("\n", 1)[0][:200] if params else ""
+        item.setToolTip(f"{Path(path).name}\n{first}".rstrip())
+
+    def _add_item(self, path: Path, front: bool = False, params: Optional[str] = None) -> QStandardItem:
         key = str(path)
         if key in self.items:
-            item = self.items[key]
-            self.history.takeItem(self.history.row(item))
+            item = self.history.takeRow(self.items[key].row())[0]
         else:
-            item = QListWidgetItem()
-            item.setData(Qt.ItemDataRole.UserRole, key)
+            item = QStandardItem()
+            item.setEditable(False)
+            item.setData(key, PathRole)
             item.setToolTip(path.name)
-            item.setSizeHint(QSize(THUMB + 8, THUMB + 8))
             self.items[key] = item
+        if params is not None:
+            self._set_params(item, params)
         if front:
-            self.history.insertItem(0, item)
+            self.history.insertRow(0, item)
         else:
-            self.history.addItem(item)
-        while self.history.count() > HISTORY_LIMIT:
-            old = self.history.takeItem(self.history.count() - 1)
-            self.items.pop(old.data(Qt.ItemDataRole.UserRole), None)
+            self.history.appendRow(item)
+        while self.history.rowCount() > HISTORY_LIMIT:
+            old = self.history.takeRow(self.history.rowCount() - 1)[0]
+            self.items.pop(old.data(PathRole), None)
+        self._update_counts()
         return item
 
     def _add_external(self, paths: List[Path]) -> None:
@@ -932,46 +1356,101 @@ class MainWindow(QMainWindow):
             self._add_item(p, front=True)
         self._load_thumbs(paths)
         if paths:
-            self.history.setCurrentItem(self.items[str(paths[0])])
+            self._set_current(str(paths[0]))
 
-    def _selected_path(self) -> Optional[str]:
-        item = self.history.currentItem()
-        return item.data(Qt.ItemDataRole.UserRole) if item else None
+    def _update_counts(self) -> None:
+        n = self.history.rowCount()
+        text = f"{n} image{'s' if n != 1 else ''}"
+        self.count_label.setText(text)
+        self.dir_label.setText(str(self.out_dir))
+        if hasattr(self, "gallery_sub"):
+            self.gallery_sub.setText(f"{text} · {self.out_dir}")
 
-    def _on_select(self, item: Optional[QListWidgetItem], _prev=None) -> None:
+    # selection: one current image, mirrored in the filmstrip and the gallery grid
+    def _on_view_current(self, src_index: QModelIndex) -> None:
+        if not self._syncing:
+            self._set_current(src_index.data(PathRole) if src_index.isValid() else None)
+
+    def _set_current(self, path: Optional[str]) -> None:
+        item = self.items.get(path) if path else None
+        self._syncing = True
+        try:
+            for view, idx in ((self.strip, item.index() if item else QModelIndex()),
+                              (self.gallery, self.proxy.mapFromSource(item.index()) if item else QModelIndex())):
+                sel = view.selectionModel()
+                if idx.isValid():
+                    sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+                    view.scrollTo(idx)
+                else:
+                    sel.clear()
+        finally:
+            self._syncing = False
+        if path != self.current_path or item is None:
+            self.current_path = path if item else None
+            self._show_current()
+
+    def _show_current(self) -> None:
         self._update_image_actions()
-        if item is None:
-            self.view.clear_image()
-            self.info.clear()
+        path = self.current_path
+        canvases, panels = (self.view, self.g_view), (self.details, self.g_details)
+        if path is None:
+            for c in canvases:
+                c.clear_image()
+            for d in panels:
+                d.clear()
+            self.file_label.setText("")
+            self.g_file.setText("")
+            self.kind_chip.hide()
             return
-        path = item.data(Qt.ItemDataRole.UserRole)
+        name = Path(path).name
+        self.file_label.setText(name)
+        self.g_file.setText(name)
         reader = QImageReader(path)
         reader.setAutoTransform(True)
         image = reader.read()
         if image.isNull():
-            self.view.clear_image(f"Can't read {Path(path).name}")
-            self.info.clear()
+            for c in canvases:
+                c.clear_image(f"Can't read {name}")
+            for d in panels:
+                d.clear(f"Can't read {name}")
+            self.kind_chip.hide()
             return
-        self.view.set_image(image, path)
         params = image.text("parameters")
-        self.info.setPlainText(f"{Path(path).name}  ({image.width()}×{image.height()})\n\n{params}".rstrip())
-        item.setToolTip(f"{Path(path).name}\n{params.splitlines()[0][:200] if params else ''}")
+        item = self.items.get(path)
+        if item is not None and item.data(ParamsRole) is None:
+            self._set_params(item, params)
+        for c in canvases:
+            c.set_image(image, path)
+        for d in panels:
+            d.show_info(path, image.size(), params)
+        details = parse_parameters(params)["details"]
+        self.kind_chip.setText("refined" if is_refined(path, details) else "txt2img")
+        self.kind_chip.setVisible(bool(params) and not self._compact)
 
     def _update_image_actions(self) -> None:
-        has = self.history.currentItem() is not None
-        self.refine_btn.setEnabled(has and self.ready)
-        self.load_btn.setEnabled(has)
+        has = self.current_path is not None
+        for b in (self.refine_btn, self.g_refine_btn):
+            b.setEnabled(has and self.ready)
+        for b in (self.load_btn, self.g_use_btn, self.open_btn, self.copy_img_btn, self.reveal_btn):
+            b.setEnabled(has)
+
+    def _view_menu(self, view: QListView, pos) -> None:
+        idx = view.indexAt(pos)
+        if idx.isValid():
+            src = self.proxy.mapToSource(idx) if view is self.gallery else idx
+            self._set_current(src.data(PathRole))
+        self._image_menu(view.viewport().mapToGlobal(pos))
 
     def _image_menu(self, global_pos) -> None:
-        path = self._selected_path()
+        path = self.current_path
         if not path:
             return
         m = QMenu(self)
         m.addAction("Upscale / refine", self.refine_selected).setEnabled(self.ready)
         m.addAction("Load settings", self.load_selected_settings)
         m.addSeparator()
-        m.addAction("Copy prompt", lambda: self._copy_info(path, "positive"))
-        m.addAction("Copy seed", lambda: self._copy_info(path, "seed"))
+        m.addAction("Copy prompt", lambda: self._copy_info("positive"))
+        m.addAction("Copy seed", lambda: self._copy_info("seed"))
         m.addAction("Copy path", lambda: QGuiApplication.clipboard().setText(path))
         m.addSeparator()
         m.addAction("Open", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
@@ -979,7 +1458,10 @@ class MainWindow(QMainWindow):
                     lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent))))
         m.exec(global_pos)
 
-    def _copy_info(self, path: str, key: str) -> None:
+    def _copy_info(self, key: str) -> None:
+        path = self.current_path
+        if not path:
+            return
         try:
             value = getattr(load_source(Path(path)), key)
         except OSError:
@@ -988,6 +1470,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"No {key} stored in {Path(path).name}", 5000)
         else:
             QGuiApplication.clipboard().setText(str(value))
+            self.statusBar().showMessage(f"Copied the {'prompt' if key == 'positive' else key}", 3000)
 
     # ------------------------------------------------------------------ drag & drop
     def dragEnterEvent(self, event) -> None:
@@ -1003,10 +1486,8 @@ class MainWindow(QMainWindow):
         q = self.qs
         if q.value("geometry"):
             self.restoreGeometry(q.value("geometry"))
-        if q.value("split"):
-            self.split.restoreState(q.value("split"))
-        if q.value("right"):
-            self.right.restoreState(q.value("right"))
+        if q.value("layout/split"):
+            self.split.restoreState(q.value("layout/split"))
         self.prompt.setPlainText(q.value("prompt", "") or "")
         self.negative.setPlainText(q.value("negative", "") or "")
         self.use_template.setChecked(q.value("use_template", True, type=bool))
@@ -1016,15 +1497,14 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         q = self.qs
         q.setValue("geometry", self.saveGeometry())
-        q.setValue("split", self.split.saveState())
-        q.setValue("right", self.right.saveState())
+        q.setValue("layout/split", self.split.saveState())
         q.setValue("prompt", self.prompt.toPlainText())
         q.setValue("negative", self.negative.toPlainText())
         q.setValue("use_template", self.use_template.isChecked())
         q.setValue("random_seed", self.random_seed.isChecked())
         q.setValue("seed", self.seed.text())
         q.sync()
-        self.status.setText("Shutting down…")
+        self._set_engine("Shutting down…", theme.AMBER)
         for loader in self.loaders:
             loader.requestInterruption()
         self.worker.stop()
@@ -1061,7 +1541,7 @@ def _workflow_values(txt2img: str, img2img: str) -> dict:
     return {k: v for k, v in out.items() if v is not None}
 
 
-def _strip_template(prompt: str, template: Optional[str]) -> Tuple[str, bool]:
+def _strip_template(prompt: str, template: Optional[str]) -> tuple:
     """Undo ``apply_template``: (prompt without the template, whether it was there)."""
     t = (template or "").strip()
     if t and prompt.endswith(t):
@@ -1072,7 +1552,6 @@ def _strip_template(prompt: str, template: Optional[str]) -> Tuple[str, bool]:
 def _base_pass_values(img) -> dict:
     """Size, steps and CFG of a txt2img image, from its A1111 text. Empty for img2img
     results (they carry ``Denoising strength``), whose values describe the refine pass."""
-    import re
     text = (getattr(img, "info", {}) or {}).get("parameters")
     if not isinstance(text, str) or "Denoising strength:" in text:
         return {}
@@ -1104,6 +1583,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(APP_NAME)
     app.setApplicationDisplayName("Anima Generator")
+    theme.apply(app)
     win = MainWindow(a.config, a.comfy_dir, a.verbose, a.fast_disk)
     win.show()
     return app.exec()
