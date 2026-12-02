@@ -8,8 +8,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QModelIndex, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QDesktopServices, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QModelIndex, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
@@ -322,37 +322,86 @@ def synced_slider(spin: QDoubleSpinBox, lo: float, hi: float) -> QSlider:
 
 
 # ====================================================================== image canvas
-class ImageCanvas(QWidget):
-    """Shows one image scaled to fit with rounded corners. ``dots`` draws the dotted
-    workspace background and leaves a margin. An overlay widget (the progress card)
-    is kept at the bottom centre."""
+ZOOM_PRESETS = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0)
+_ZOOM_STEPS = (0.05, 0.1, 0.125, 0.25, 1 / 3, 0.5, 2 / 3, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0, 24.0, 32.0)
 
-    def __init__(self, dots: bool = True, placeholder: str = "No image yet") -> None:
+
+def zoom_text(z: float) -> str:
+    pct = z * 100
+    return f"{pct:.1f}%" if pct < 10 else f"{round(pct)}%"
+
+
+class ImageCanvas(QWidget):
+    """Shows one image, scaled to fit with rounded corners until zoomed. ``dots`` draws
+    the dotted workspace background and leaves a margin; ``fullscreen`` is the black,
+    borderless top-level viewer. An overlay widget (the progress card) is kept at the
+    bottom centre.
+
+    Zoom is in device pixels per image pixel, so 100% shows every image pixel as one
+    screen pixel on any display scale. Scroll zooms about the cursor, drag pans, middle
+    click toggles fit / 100%, double-click asks for fullscreen (or leaves it). Keys:
+    + / - zoom, 0 fit, 1 actual pixels, Left / Right step through the history."""
+
+    zoom_changed = Signal()
+    fullscreen_requested = Signal()
+    step_requested = Signal(int)
+
+    MAX_ZOOM = 32.0
+
+    def __init__(self, dots: bool = True, placeholder: str = "No image yet", fullscreen: bool = False) -> None:
         super().__init__()
-        self._dots = dots
+        self._dots = dots and not fullscreen
+        self._fullscreen = fullscreen
         self._pm: Optional[QPixmap] = None
         self._scaled: Optional[QPixmap] = None
         self._text = placeholder
         self._overlay: Optional[QWidget] = None
         self.path: Optional[str] = None
+        self._fit = True
+        self._zoom = 1.0                 # used when not fitting
+        self._pan = QPointF()            # image centre minus widget centre, logical px
+        self._drag: Optional[QPointF] = None
+        self._drag_pan = QPointF()
+        self._hud = ""
+        self._hud_timer = QTimer(self)
+        self._hud_timer.setSingleShot(True)
+        self._hud_timer.timeout.connect(self._hide_hud)
         self.setMinimumSize(200, 200)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if fullscreen else Qt.FocusPolicy.ClickFocus)
 
+    # ---------------------------------------------------------- image
     def clear_image(self, text: str = "No image yet") -> None:
         self._pm = self._scaled = None
         self.path = None
         self._text = text
+        self._fit, self._pan = True, QPointF()
+        self._update_cursor()
         self.update()
+        self.zoom_changed.emit()
 
     def set_image(self, image: QImage, path: Optional[str]) -> None:
-        self._pm = QPixmap.fromImage(image)
+        self.set_pixmap(QPixmap.fromImage(image), path)
+
+    def set_pixmap(self, pm: QPixmap, path: Optional[str]) -> None:
+        """A new path starts fitted; the same path keeps the zoom."""
+        if path != self.path or self._pm is None or pm.size() != self._pm.size():
+            self._fit, self._pan = True, QPointF()
+        self._pm = pm
         self._scaled = None
         self.path = path
+        self._clamp_pan()
+        self._update_cursor()
         self.update()
+        self.zoom_changed.emit()
 
     def pixmap(self) -> Optional[QPixmap]:
         return self._pm
 
+    def _has_image(self) -> bool:
+        return self._pm is not None and not self._pm.isNull()
+
+    # ---------------------------------------------------------- overlay
     def set_overlay(self, w: QWidget) -> None:
         self._overlay = w
         w.setParent(self)
@@ -366,49 +415,197 @@ class ImageCanvas(QWidget):
         h = w.sizeHint().height()
         w.setGeometry((self.width() - width) // 2, self.height() - h - 20, width, h)
 
+    # ---------------------------------------------------------- zoom state
+    def is_fit(self) -> bool:
+        return self._fit
+
+    def zoom(self) -> float:
+        """Current zoom: device pixels per image pixel (1.0 = actual pixels)."""
+        return self._fit_zoom() if self._fit else self._zoom
+
+    def zoom_label(self) -> str:
+        if not self._has_image():
+            return "Fit"
+        return f"Fit · {zoom_text(self.zoom())}" if self._fit else zoom_text(self._zoom)
+
+    def _fit_zoom(self) -> float:
+        if not self._has_image():
+            return 1.0
+        return self._target().width() / self._pm.width() * self.devicePixelRatioF()
+
+    def fit_to_view(self) -> None:
+        if not self._has_image():
+            return
+        self._fit, self._pan = True, QPointF()
+        self._changed()
+
+    def set_zoom(self, z: float, anchor: Optional[QPointF] = None) -> None:
+        """Zoom to ``z`` keeping the image point under ``anchor`` (default: the centre) still."""
+        if not self._has_image():
+            return
+        z = max(0.01, min(self.MAX_ZOOM, z))
+        anchor = QRectF(self.rect()).center() if anchor is None else anchor
+        old = self._image_rect()
+        dpr = self.devicePixelRatioF()
+        u = (anchor - old.topLeft()) / (self.zoom() / dpr)   # image point under the anchor
+        scale = z / dpr
+        top_left = anchor - u * scale
+        size = QPointF(self._pm.width(), self._pm.height()) * scale
+        self._pan = top_left + size / 2 - QRectF(self.rect()).center()
+        self._fit, self._zoom = False, z
+        self._clamp_pan()
+        self._changed()
+
+    def zoom_in(self, anchor: Optional[QPointF] = None) -> None:
+        cur = self.zoom()
+        self._zoom_to(next((s for s in _ZOOM_STEPS if s > cur * 1.001), self.MAX_ZOOM), anchor)
+
+    def zoom_out(self, anchor: Optional[QPointF] = None) -> None:
+        cur = self.zoom()
+        self._zoom_to(next((s for s in reversed(_ZOOM_STEPS) if s < cur / 1.001), 0.0), anchor)
+
+    def _zoom_to(self, z: float, anchor: Optional[QPointF], snaps: bool = False) -> None:
+        """Step / wheel zoom: never smaller than fit (or 100% for small images); reaching
+        the fit size goes back to fitting. With ``snaps``, crossing 100% or fit stops there."""
+        if not self._has_image():
+            return
+        fz, cur = self._fit_zoom(), self.zoom()
+        if snaps:
+            for mark in sorted((1.0, fz), key=lambda m: abs(m - cur)):
+                if min(cur, z) < mark < max(cur, z):
+                    z = mark
+                    break
+        z = max(min(fz, 1.0), min(self.MAX_ZOOM, z))
+        if abs(z - fz) <= fz * 1e-4:
+            self.fit_to_view()
+        else:
+            self.set_zoom(z, anchor)
+
+    def _changed(self) -> None:
+        self._update_cursor()
+        self._hud = self.zoom_label()
+        self._hud_timer.start(1200)
+        self.update()
+        self.zoom_changed.emit()
+
+    def _hide_hud(self) -> None:
+        self._hud = ""
+        self.update()
+
+    # ---------------------------------------------------------- geometry
     def _target(self) -> QRect:
+        """The fitted image rect."""
         pad = 28 if self._dots else 0
         avail = self.rect().adjusted(pad, pad, -pad, -pad)
         size = self._pm.size().scaled(avail.size(), Qt.AspectRatioMode.KeepAspectRatio)
         return QRect(avail.x() + (avail.width() - size.width()) // 2,
                      avail.y() + (avail.height() - size.height()) // 2, size.width(), size.height())
 
+    def _image_rect(self) -> QRectF:
+        if self._fit:
+            return QRectF(self._target())
+        dpr = self.devicePixelRatioF()
+        w, h = self._pm.width() * self._zoom / dpr, self._pm.height() * self._zoom / dpr
+        c = QRectF(self.rect()).center() + self._pan
+        # whole device pixels, so 100% is sharp
+        x, y = round((c.x() - w / 2) * dpr) / dpr, round((c.y() - h / 2) * dpr) / dpr
+        return QRectF(x, y, w, h)
+
+    def _clamp_pan(self) -> None:
+        """Centre an axis that fits; otherwise keep the image edges at or past the widget's."""
+        if self._fit or not self._has_image():
+            self._pan = QPointF()
+            return
+        dpr = self.devicePixelRatioF()
+        ex = (self._pm.width() * self._zoom / dpr - self.width()) / 2
+        ey = (self._pm.height() * self._zoom / dpr - self.height()) / 2
+        self._pan = QPointF(max(-ex, min(ex, self._pan.x())) if ex > 0 else 0.0,
+                            max(-ey, min(ey, self._pan.y())) if ey > 0 else 0.0)
+
+    def _pannable(self) -> bool:
+        if self._fit or not self._has_image():
+            return False
+        r = self._image_rect()
+        return r.width() > self.width() or r.height() > self.height()
+
+    def _update_cursor(self) -> None:
+        if self._drag is not None:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self._pannable():
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.unsetCursor()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._scaled = None
+        self._clamp_pan()
+        self._update_cursor()
         self._place_overlay()
+        self.zoom_changed.emit()
 
+    # ---------------------------------------------------------- painting
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        if self._dots:
+        if self._fullscreen:
+            p.fillRect(self.rect(), QColor("#000000"))
+        elif self._dots:
             p.fillRect(self.rect(), QBrush(theme.dot_tile()))
-        if self._pm is None or self._pm.isNull():
+        if not self._has_image():
             self._paint_placeholder(p)
             return
-        tgt = self._target()
-        if tgt.width() <= 0 or tgt.height() <= 0:
+        r = self._image_rect()
+        if r.width() <= 0 or r.height() <= 0:
             return
         dpr = self.devicePixelRatioF()
-        if self._scaled is None or self._scaled.size() != tgt.size() * dpr:
-            self._scaled = self._pm.scaled(tgt.size() * dpr, Qt.AspectRatioMode.IgnoreAspectRatio,
-                                           Qt.TransformationMode.SmoothTransformation)
-            self._scaled.setDevicePixelRatio(dpr)
-        r = QRectF(tgt)
-        if self._dots:  # soft shadow
+        view = QRectF(self.rect())
+        covers = r.contains(view)        # zoomed past every edge: no corners or shadow to draw
+        rounded = not self._fullscreen and not covers
+        if self._dots and view.contains(r):  # soft shadow
             p.setPen(Qt.PenStyle.NoPen)
             for k in range(1, 9):
                 p.setBrush(QColor(0, 0, 0, 16))
                 p.drawRoundedRect(r.adjusted(-k, -k + 8, k, k + 12), 10 + k, 10 + k)
         path = QPainterPath()
         path.addRoundedRect(r, 10, 10)
-        p.setClipPath(path)
-        p.drawPixmap(tgt.topLeft(), self._scaled)
+        if rounded:
+            p.setClipPath(path)
+        if self._fit or self.zoom() < 1.0:
+            # Fitted or downscaled: a smooth pre-scaled copy looks far better than on-the-fly sampling.
+            size = QSize(round(r.width() * dpr), round(r.height() * dpr))
+            if self._scaled is None or self._scaled.size() != size:
+                self._scaled = self._pm.scaled(size, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                               Qt.TransformationMode.SmoothTransformation)
+                self._scaled.setDevicePixelRatio(dpr)
+            p.drawPixmap(r.topLeft(), self._scaled)
+        else:
+            # 100% and up: draw only the visible part, interpolated (bilinear) so in-between zooms
+            # don't stair-step. Exactly 100% maps pixel to pixel and needs no filtering.
+            self._scaled = None
+            vis = r.intersected(view)
+            s = r.width() / self._pm.width()
+            src = QRectF((vis.x() - r.x()) / s, (vis.y() - r.y()) / s, vis.width() / s, vis.height() / s)
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, abs(self.zoom() - 1.0) > 1e-6)
+            p.drawPixmap(vis, self._pm, src)
         p.setClipping(False)
-        p.setPen(QPen(QColor(theme.RAISED_BORDER), 1))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawPath(path)
+        if rounded:
+            p.setPen(QPen(QColor(theme.RAISED_BORDER), 1))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        if self._hud:
+            self._paint_hud(p)
+
+    def _paint_hud(self, p: QPainter) -> None:
+        p.setFont(theme.font(12, QFont.Weight.DemiBold, mono=True))
+        fm = p.fontMetrics()
+        w, h = fm.horizontalAdvance(self._hud) + 24, fm.height() + 12
+        box = QRectF((self.width() - w) / 2, 14, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(11, 14, 18, 215))
+        p.drawRoundedRect(box, h / 2, h / 2)
+        p.setPen(QColor(theme.TEXT))
+        p.drawText(box, Qt.AlignmentFlag.AlignCenter, self._hud)
 
     def _paint_placeholder(self, p: QPainter) -> None:
         icon = theme.pixmap("image", theme.MUTED, 40, 1.3)
@@ -418,9 +615,67 @@ class ImageCanvas(QWidget):
         p.setFont(theme.font(12))
         p.drawText(QRect(0, c.y() + 12, self.width(), 20), Qt.AlignmentFlag.AlignHCenter, self._text)
 
+    # ---------------------------------------------------------- input
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y()
+        if not self._has_image() or dy == 0:
+            event.ignore()
+            return
+        self._zoom_to(self.zoom() * 1.2 ** (dy / 120), event.position(), snaps=True)
+        event.accept()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._pannable():
+            self._drag, self._drag_pan = event.position(), QPointF(self._pan)
+            self._update_cursor()
+        elif event.button() == Qt.MouseButton.MiddleButton and self._has_image():
+            if self._fit:
+                self.set_zoom(1.0, event.position())
+            else:
+                self.fit_to_view()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is not None:
+            self._pan = self._drag_pan + (event.position() - self._drag)
+            self._clamp_pan()
+            self.update()
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._drag = None
+            self._update_cursor()
+        else:
+            super().mouseReleaseEvent(event)
+
     def mouseDoubleClickEvent(self, event) -> None:
-        if self.path:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.path))
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if self._fullscreen:
+            self.close()
+        elif self._has_image():
+            self.fullscreen_requested.emit()
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+            self.zoom_in()
+        elif key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+            self.zoom_out()
+        elif key == Qt.Key.Key_0:
+            self.fit_to_view()
+        elif key == Qt.Key.Key_1:
+            self.set_zoom(1.0)
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self.step_requested.emit(-1 if key == Qt.Key.Key_Left else 1)
+        elif self._fullscreen and key in (Qt.Key.Key_Escape, Qt.Key.Key_F, Qt.Key.Key_F11,
+                                          Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.close()
+        else:
+            super().keyPressEvent(event)
 
 
 class ProgressCard(QFrame):

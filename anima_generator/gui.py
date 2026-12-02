@@ -23,6 +23,7 @@ import logging
 import queue
 import random
 import re
+import shutil
 import sys
 import time
 from dataclasses import dataclass
@@ -43,10 +44,10 @@ from .engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, DEFAULT_UPSCALE,
                        PROJECT_DIR, Settings, load_settings, populate, resolve_names)
-from .widgets import (BadgeRole, Card, DetailsPanel, ElidedLabel, HistoryFilter, ImageCanvas, LoraChain,
-                      ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch, ThumbDelegate, ThumbRole, button,
+from .widgets import (ZOOM_PRESETS, BadgeRole, Card, DetailsPanel, ElidedLabel, HistoryFilter, ImageCanvas,
+                      LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch, ThumbDelegate, ThumbRole, button,
                       display_name, field, icon_button, is_refined, item_badges, label, no_buttons, parse_parameters, section_label,
-                      set_tone, synced_slider, vline)
+                      set_tone, synced_slider, vline, zoom_text)
 
 from .workflow import is_sampler, load_workflow, sampler_role
 
@@ -345,6 +346,7 @@ class MainWindow(QMainWindow):
         self.loaders: List[ThumbLoader] = []
         self.jobs: List[dict] = []                 # queue tab: {id, title, sub, running}
         self.current_path: Optional[str] = None
+        self.fs_view: Optional[ImageCanvas] = None  # the fullscreen viewer while open
         self._syncing = False
 
         self.history = QStandardItemModel(self)
@@ -394,6 +396,8 @@ class MainWindow(QMainWindow):
         act("Cancel", self.cancel, ["Escape"])
         act("Show Generate", lambda: self._show_page(0), ["Ctrl+1"])
         act("Show Gallery", lambda: self._show_page(1), ["Ctrl+2"])
+        act("Fullscreen", self._toggle_fullscreen, ["F11"])
+        act("Save image as…", self._save_as, [QKeySequence.StandardKey.SaveAs])
 
     # ------------------------------------------------------------------ layout
     def _build_ui(self) -> None:
@@ -756,15 +760,28 @@ class MainWindow(QMainWindow):
         self.reveal_btn.clicked.connect(self._reveal_current)
         self.copy_img_btn = icon_button("copy", "Copy image")
         self.copy_img_btn.clicked.connect(self._copy_image)
-        self.open_btn = icon_button("maximize", "Open full size")
-        self.open_btn.clicked.connect(self._open_current)
+        self.open_btn = icon_button("maximize", "Fullscreen (F11, or double-click the image)")
+        self.open_btn.clicked.connect(self._toggle_fullscreen)
+        self.view = ImageCanvas(dots=True)
+        self._wire_canvas(self.view)
+        self.zoom_btn = QToolButton()
+        self.zoom_btn.setObjectName("zoomButton")
+        self.zoom_btn.setFont(theme.font(12, mono=True))
+        self.zoom_btn.setFixedHeight(36)
+        self.zoom_btn.setMinimumWidth(60)
+        self.zoom_btn.setAccessibleName("Zoom")
+        self.zoom_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        zoom_menu = QMenu(self.zoom_btn)
+        zoom_menu.aboutToShow.connect(lambda: self._fill_zoom_menu(zoom_menu, self.view))
+        self.zoom_btn.setMenu(zoom_menu)
+        self.view.zoom_changed.connect(self._update_zoom_btn)
+        self._update_zoom_btn()
+        th.addWidget(self.zoom_btn)
         for b in (self.reveal_btn, self.copy_img_btn, self.open_btn):
             th.addWidget(b)
         self._compact = False
 
-        self.view = ImageCanvas(dots=True)
-        self.view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.view.customContextMenuRequested.connect(lambda pos: self._image_menu(self.view.mapToGlobal(pos)))
         self.progress_card = ProgressCard()
         self.view.set_overlay(self.progress_card)
         self.progress_card.hide()
@@ -788,6 +805,12 @@ class MainWindow(QMainWindow):
         sl.addWidget(self.strip)
         v.addWidget(strip_bar)
         return col
+
+    def _update_zoom_btn(self) -> None:
+        v = self.view
+        self.zoom_btn.setText(zoom_text(v.zoom()) if v.pixmap() is not None else "Fit")
+        self.zoom_btn.setToolTip(f"Zoom: {v.zoom_label()}. Scroll on the image to zoom, drag to pan, "
+                                 "0 fits, 1 shows actual pixels")
 
     def _viewer_resized(self, width: int) -> None:
         """Below 600 px the toolbar's text buttons show only their icons, so nothing is cut off."""
@@ -945,8 +968,7 @@ class MainWindow(QMainWindow):
         bv.setSpacing(16)
         self.g_view = ImageCanvas(dots=False, placeholder="No image selected")
         self.g_view.setFixedHeight(360)
-        self.g_view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.g_view.customContextMenuRequested.connect(lambda pos: self._image_menu(self.g_view.mapToGlobal(pos)))
+        self._wire_canvas(self.g_view)
         bv.addWidget(self.g_view)
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -1195,6 +1217,74 @@ class MainWindow(QMainWindow):
         folder = Path(self.current_path).parent if self.current_path else self.out_dir
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
+    def _save_as(self) -> None:
+        """Save a copy of the current image. Same format: the file is copied, metadata and
+        all; another format is re-encoded (only PNG keeps the generation parameters)."""
+        path = self.current_path
+        if not path:
+            return
+        src = Path(path)
+        filters = {".png": "PNG image (*.png)", ".jpg": "JPEG image (*.jpg *.jpeg)", ".webp": "WebP image (*.webp)"}
+        src_ext = ".jpg" if src.suffix.lower() == ".jpeg" else src.suffix.lower()
+        start = Path(self.qs.value("save_dir", "") or src.parent) / src.name
+        dest, chosen = QFileDialog.getSaveFileName(self, "Save image as", str(start), ";;".join(filters.values()),
+                                                   filters.get(src_ext, filters[".png"]))
+        if not dest:
+            return
+        d = Path(dest)
+        if d.suffix.lower() not in IMAGE_SUFFIXES:
+            d = d.with_name(d.name + next((e for e, f in filters.items() if f == chosen), src_ext))
+        d_ext = ".jpg" if d.suffix.lower() == ".jpeg" else d.suffix.lower()
+        try:
+            if d.exists() and d.resolve() == src.resolve():
+                return
+            if d_ext == src_ext:
+                shutil.copyfile(src, d)
+            else:
+                reader = QImageReader(str(src))
+                reader.setAutoTransform(True)
+                image = reader.read()
+                if image.isNull() or not image.save(str(d), quality=95):
+                    raise OSError(f"couldn't write {d.suffix} image")
+        except OSError as e:
+            QMessageBox.warning(self, "Save image", f"Couldn't save {d.name}:\n{e}")
+            return
+        self.qs.setValue("save_dir", str(d.parent))
+        note = "" if d_ext in (src_ext, ".png") else " (generation parameters not kept in this format)"
+        self.statusBar().showMessage(f"Saved {d.name}{note}", 6000)
+
+    def _toggle_fullscreen(self) -> None:
+        if self.fs_view is not None:
+            self.fs_view.close()
+            return
+        pm = self.view.pixmap()
+        if not self.current_path or pm is None:
+            return
+        fs = ImageCanvas(dots=False, fullscreen=True)
+        fs.setWindowTitle(Path(self.current_path).name)
+        fs.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        fs.set_pixmap(pm, self.current_path)
+        self._wire_canvas(fs)
+        fs.destroyed.connect(lambda: setattr(self, "fs_view", None))
+        self.fs_view = fs
+        screen = self.screen()
+        if screen is not None:
+            fs.setGeometry(screen.geometry())
+        fs.showFullScreen()
+        fs.activateWindow()
+        fs.setFocus()
+
+    def _step_current(self, delta: int) -> None:
+        """Previous / next image in the filmstrip, or in the filtered grid on the Gallery page."""
+        item = self.items.get(self.current_path) if self.current_path else None
+        if item is None:
+            return
+        gallery = self.pages.currentIndex() == 1
+        model = self.proxy if gallery else self.history
+        idx = self.proxy.mapFromSource(item.index()) if gallery else item.index()
+        if idx.isValid() and 0 <= idx.row() + delta < model.rowCount():
+            self._set_current(model.index(idx.row() + delta, 0).data(PathRole))
+
     def _copy_image(self) -> None:
         pm = self.view.pixmap()
         if pm is not None:
@@ -1396,6 +1486,8 @@ class MainWindow(QMainWindow):
         path = self.current_path
         canvases, panels = (self.view, self.g_view), (self.details, self.g_details)
         if path is None:
+            if self.fs_view is not None:
+                self.fs_view.close()
             for c in canvases:
                 c.clear_image()
             for d in panels:
@@ -1421,8 +1513,12 @@ class MainWindow(QMainWindow):
         item = self.items.get(path)
         if item is not None and item.data(ParamsRole) is None:
             self._set_params(item, params)
+        pm = QPixmap.fromImage(image)
         for c in canvases:
-            c.set_image(image, path)
+            c.set_pixmap(pm, path)
+        if self.fs_view is not None:
+            self.fs_view.set_pixmap(pm, path)
+            self.fs_view.setWindowTitle(name)
         for d in panels:
             d.show_info(path, image.size(), params)
         details = parse_parameters(params)["details"]
@@ -1433,7 +1529,7 @@ class MainWindow(QMainWindow):
         has = self.current_path is not None
         for b in (self.refine_btn, self.g_refine_btn):
             b.setEnabled(has and self.ready)
-        for b in (self.load_btn, self.g_use_btn, self.open_btn, self.copy_img_btn, self.reveal_btn):
+        for b in (self.load_btn, self.g_use_btn, self.open_btn, self.copy_img_btn, self.reveal_btn, self.zoom_btn):
             b.setEnabled(has)
 
     def _view_menu(self, view: QListView, pos) -> None:
@@ -1441,24 +1537,62 @@ class MainWindow(QMainWindow):
         if idx.isValid():
             src = self.proxy.mapToSource(idx) if view is self.gallery else idx
             self._set_current(src.data(PathRole))
-        self._image_menu(view.viewport().mapToGlobal(pos))
+        if self.current_path:
+            self._image_menu(view.viewport().mapToGlobal(pos))
 
-    def _image_menu(self, global_pos) -> None:
+    def _wire_canvas(self, canvas: ImageCanvas) -> None:
+        canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        canvas.customContextMenuRequested.connect(lambda pos: self._image_menu(canvas.mapToGlobal(pos), canvas))
+        canvas.fullscreen_requested.connect(self._toggle_fullscreen)
+        canvas.step_requested.connect(self._step_current)
+
+    def _image_menu(self, global_pos, canvas: Optional[ImageCanvas] = None) -> None:
         path = self.current_path
-        if not path:
-            return
-        m = QMenu(self)
-        m.addAction("Upscale / refine", self.refine_selected).setEnabled(self.ready)
-        m.addAction("Load settings", self.load_selected_settings)
-        m.addSeparator()
-        m.addAction("Copy prompt", lambda: self._copy_info("positive"))
-        m.addAction("Copy seed", lambda: self._copy_info("seed"))
-        m.addAction("Copy path", lambda: QGuiApplication.clipboard().setText(path))
-        m.addSeparator()
-        m.addAction("Open", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
-        m.addAction("Open containing folder",
-                    lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent))))
+        m = QMenu(canvas or self)
+        if path:
+            m.addAction("Open in image viewer", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
+            m.addAction("Copy image", self._copy_image)
+            m.addAction("Save as…", self._save_as)
+            if canvas is not None:
+                m.addSeparator()
+                self._fill_zoom_menu(m.addMenu("Zoom"), canvas)
+                m.addAction("Exit fullscreen" if canvas is self.fs_view else "Fullscreen", self._toggle_fullscreen)
+            m.addSeparator()
+            m.addAction("Upscale / refine", self.refine_selected).setEnabled(self.ready)
+            m.addAction("Load settings", self.load_selected_settings)
+            m.addSeparator()
+            m.addAction("Copy prompt", lambda: self._copy_info("positive"))
+            m.addAction("Copy seed", lambda: self._copy_info("seed"))
+            m.addAction("Copy path", lambda: QGuiApplication.clipboard().setText(path))
+            m.addAction("Open containing folder",
+                        lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent))))
+            m.addSeparator()
+        m.addAction("Open image…", self.open_image)
         m.exec(global_pos)
+
+    @staticmethod
+    def _fill_zoom_menu(m: QMenu, canvas: ImageCanvas) -> None:
+        m.clear()
+        has = canvas.pixmap() is not None
+        z, fit = canvas.zoom(), canvas.is_fit()
+
+        def add(text: str, fn, keys: str = "", checked: Optional[bool] = None) -> None:
+            a = m.addAction(text, fn)
+            a.setEnabled(has)
+            if keys:
+                a.setShortcut(QKeySequence(keys))
+            if checked is not None:
+                a.setCheckable(True)
+                a.setChecked(has and checked)
+
+        add("Zoom in", canvas.zoom_in, "+")
+        add("Zoom out", canvas.zoom_out, "-")
+        m.addSeparator()
+        add("Fit to window", canvas.fit_to_view, "0", fit)
+        for preset in ZOOM_PRESETS:
+            text = f"{round(preset * 100)}%" + (" (actual pixels)" if preset == 1.0 else "")
+            add(text, lambda p=preset: canvas.set_zoom(p), "1" if preset == 1.0 else "",
+                not fit and abs(z - preset) < 1e-3)
 
     def _copy_info(self, key: str) -> None:
         path = self.current_path
@@ -1506,6 +1640,8 @@ class MainWindow(QMainWindow):
         q.setValue("random_seed", self.random_seed.isChecked())
         q.setValue("seed", self.seed.text())
         q.sync()
+        if self.fs_view is not None:
+            self.fs_view.close()
         self._set_engine("Shutting down…", theme.AMBER)
         for loader in self.loaders:
             loader.requestInterruption()

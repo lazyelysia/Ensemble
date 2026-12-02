@@ -55,7 +55,11 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 - **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template stripped),
   negative, seed, model, LoRAs and, for txt2img images, size, steps and CFG into the form.
 - History shows the output folder, newest first. Drop images onto the window, or use Open image, to add others.
-  Double-click an image to open the file; right-click for copy prompt / seed / path.
+  Double-click a thumbnail to open the file. In the viewer, scroll to zoom (about the cursor), drag to pan,
+  middle-click to toggle fit / 100%; keys `+` `-`, `0` fit, `1` actual pixels (100% = one image pixel per screen
+  pixel), `←` `→` previous / next. The zoom button below the image has presets. Double-click the image (or F11) for
+  fullscreen; Esc or double-click leaves it. Right-click for open, copy image, save as (Ctrl+Shift+S), zoom,
+  copy prompt / seed / path.
 - The prompt, negative, seed mode, output folder and window layout are remembered (`~/.config/anima-generator/anima-generator.conf`).
   The other fields are read from the config file on each start.
 - The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the

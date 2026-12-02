@@ -255,6 +255,8 @@ QToolButton { background: transparent; border: 1px solid transparent; border-rad
 QToolButton:hover { background: #1f2630; }
 QToolButton:pressed { background: #1a2029; }
 QToolButton[outlined="true"] { border-color: @INPUT_BORDER; }
+QToolButton#zoomButton { border-color: @INPUT_BORDER; padding: 0 10px; color: @TEXT2; }
+QToolButton#zoomButton::menu-indicator { image: none; width: 0; }
 QToolButton[variant="aspect"] { background: @PANEL; border: 1px solid @INPUT_BORDER; border-radius: 8px; color: @TEXT2;
     font-size: 11px; font-weight: 600; padding: 4px 0; }
 QToolButton[variant="aspect"]:hover { background: #161b22; }
