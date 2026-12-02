@@ -19,13 +19,13 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QIm
                            QPainter, QPainterPath, QPen, QPixmap, QShortcut, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit,
-                               QScrollArea, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
+                               QScrollArea, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QVBoxLayout, QWidget)
 
 from . import characters as chars
 from . import theme
 from .characters import Character
-from .widgets import (CharacterImages, CharacterRole, ElidedLabel, LoraChain, PathRole, ThumbDelegate, ThumbRole,
+from .widgets import (CharacterImages, CharacterRole, ElidedButton, ElidedLabel, LoraChain, PathRole, ThumbDelegate, ThumbRole,
                       button, display_name, field, icon_button, label, section_label, set_tone)
 
 IdRole = Qt.ItemDataRole.UserRole
@@ -176,6 +176,7 @@ def code_label() -> QLabel:
     lab.setObjectName("code")
     lab.setFont(theme.font(12, mono=True))
     lab.setWordWrap(True)
+    lab.setMinimumWidth(1)   # a long unbroken token must not widen the sheet past the window
     lab.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
     return lab
 
@@ -210,8 +211,15 @@ class CharactersPage(QWidget):
         h = QHBoxLayout(self)
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(0)
-        h.addWidget(self._build_roster(), 1)
-        h.addWidget(self._build_sheet())
+        # The sheet's width is the user's: drag the line between it and the roster (saved on exit).
+        self.split = QSplitter(Qt.Orientation.Horizontal)
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self._build_roster())
+        self.split.addWidget(self._build_sheet())
+        self.split.setStretchFactor(0, 1)
+        self.split.setStretchFactor(1, 0)
+        self.split.setSizes([900, 390])
+        h.addWidget(self.split)
 
     # ------------------------------------------------------------------ layout
     def _build_roster(self) -> QWidget:
@@ -303,7 +311,8 @@ class CharactersPage(QWidget):
     def _build_sheet(self) -> QFrame:
         drawer = QFrame()
         drawer.setObjectName("panel")
-        drawer.setFixedWidth(390)
+        drawer.setMinimumWidth(320)
+        drawer.setMaximumWidth(820)
         dv = QVBoxLayout(drawer)
         dv.setContentsMargins(0, 0, 0, 0)
         dv.setSpacing(0)
@@ -349,6 +358,8 @@ class CharactersPage(QWidget):
         self.name = label("", 24, weight=QFont.Weight.DemiBold, heading=True, wrap=True)
         self.desc = label("", 12, "secondary", wrap=True)
         self.tags = label("", 11, "label", wrap=True)
+        for lab in (self.name, self.desc, self.tags):
+            lab.setMinimumWidth(1)   # wrap, but never hold the sheet wider than its splitter share
         names.addWidget(self.name)
         names.addWidget(self.desc)
         names.addWidget(self.tags)
@@ -357,7 +368,11 @@ class CharactersPage(QWidget):
 
         acts = QHBoxLayout()
         acts.setSpacing(8)
-        self.gen_btn = button("Generate with", "sparkles", "primary", icon_color=theme.ON_ACCENT)
+        self.gen_btn = ElidedButton("Generate with")
+        self.gen_btn.setIcon(theme.icon("sparkles", theme.ON_ACCENT, size=16))
+        self.gen_btn.setIconSize(QSize(16, 16))
+        self.gen_btn.setProperty("variant", "primary")
+        self.gen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.gen_btn.setToolTip("Make this the active character and go to Generate")
         self.gen_btn.clicked.connect(lambda: self.selected and self.generate_with.emit(self.selected))
         full = button("Full prompt", "copy")
@@ -396,6 +411,8 @@ class CharactersPage(QWidget):
         self.loras.setObjectName("code")
         self.loras.setFont(theme.font(12, mono=True))
         self.loras.setTextFormat(Qt.TextFormat.RichText)
+        self.loras.setWordWrap(True)
+        self.loras.setMinimumWidth(1)
         v.addWidget(self.loras)
         v.addWidget(label("Added to the front of the LoRA chain while this is the active character.", 12,
                           "muted", wrap=True))
@@ -541,7 +558,8 @@ class CharactersPage(QWidget):
         self.desc.setVisible(bool(c.description))
         self.tags.setText("  ·  ".join(c.tags))
         self.tags.setVisible(bool(c.tags))
-        self.gen_btn.setText(f"Generate with {c.name}" if len(c.name) <= 14 else "Generate with")
+        self.name.setToolTip(c.name)
+        self.gen_btn.setText(f"Generate with {c.name}")
         self.prompt.setText(c.prompt or "(empty)")
         self.negative.setText(c.negative)
         self.neg_box.setVisible(bool(c.negative))

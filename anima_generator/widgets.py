@@ -244,6 +244,53 @@ class ElidedLabel(QLabel):
         super().setText(self.fontMetrics().elidedText(self._full, self._mode, max(0, self.width())))
 
 
+class ElidedButton(QPushButton):
+    """A push button whose text is shortened with "…" to the width it gets, so a long text
+    (a character's name) never forces its layout wider than the window."""
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self._full = ""
+        # QPushButton's default (Minimum) treats the full text's width as a floor; let it shrink.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setText(text)
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt API)
+        self._full = text or ""
+        self._elide()
+        self.updateGeometry()
+
+    def full_text(self) -> str:
+        return self._full
+
+    def _chrome(self) -> int:
+        """Width the button takes beyond its text: padding, border and icon."""
+        shown = super().text().replace("&&", "&")
+        return super().sizeHint().width() - self.fontMetrics().horizontalAdvance(shown)
+
+    def sizeHint(self) -> QSize:
+        hint = super().sizeHint()
+        return QSize(self._chrome() + self.fontMetrics().horizontalAdvance(self._full) + 2, hint.height())
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(self._chrome() + self.fontMetrics().horizontalAdvance("Gen…"), super().minimumSizeHint().height())
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._elide()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._elide()
+
+    def _elide(self) -> None:
+        room = max(0, self.width() - self._chrome() - 2)
+        text = self.fontMetrics().elidedText(self._full, Qt.TextElideMode.ElideRight, room)
+        if text.replace("&&", "&") != super().text().replace("&&", "&"):
+            super().setText(text.replace("&", "&&"))
+
+
 class Card(QFrame):
     """A rounded panel section: an uppercase title row (with optional widgets on the
     right) above its content. Add content to ``card.lay``."""

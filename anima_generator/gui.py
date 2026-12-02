@@ -2127,6 +2127,8 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(q.value("geometry"))
         if q.value("layout/split"):
             self.split.restoreState(q.value("layout/split"))
+        if q.value("layout/characters_split"):
+            self.characters_page.split.restoreState(q.value("layout/characters_split"))
         self.prompt.setPlainText(q.value("prompt", "") or "")
         self.negative.setPlainText(q.value("negative", "") or "")
         self.use_template.setChecked(q.value("use_template", True, type=bool))
@@ -2142,6 +2144,7 @@ class MainWindow(QMainWindow):
         q = self.qs
         q.setValue("geometry", self.saveGeometry())
         q.setValue("layout/split", self.split.saveState())
+        q.setValue("layout/characters_split", self.characters_page.split.saveState())
         q.setValue("prompt", self.prompt.toPlainText())
         q.setValue("negative", self.negative.toPlainText())
         q.setValue("use_template", self.use_template.isChecked())
