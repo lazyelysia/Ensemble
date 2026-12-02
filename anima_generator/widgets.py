@@ -8,10 +8,10 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QModelIndex, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
+from PySide6.QtCore import QModelIndex, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
-                               QHBoxLayout, QLabel, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
+                               QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
@@ -726,21 +726,32 @@ class ProgressCard(QFrame):
 # ====================================================================== history thumbnails
 class ThumbDelegate(QStyledItemDelegate):
     """Rounded, cover-cropped thumbnails with a teal ring when selected. ``badges``
-    adds the seed (bottom left) and refine badge (top right)."""
+    adds the seed (bottom left) and refine badge (top right). With ``fit_height`` a tile
+    is ``size``'s height times ``zoom`` and as wide as the image's own aspect ratio needs,
+    so the whole image shows (``size`` is used until the thumbnail has loaded)."""
 
-    def __init__(self, size: QSize, badges: bool = False, parent=None) -> None:
+    PAD = 4  # gap between a tile's cell and its rounded frame
+
+    def __init__(self, size: QSize, badges: bool = False, parent=None, fit_height: bool = False) -> None:
         super().__init__(parent)
         self.size = size
         self.badges = badges
+        self.fit_height = fit_height
+        self.zoom = 1.0
 
     def sizeHint(self, option, index) -> QSize:
-        return self.size
+        h = round(self.size.height() * self.zoom)
+        pm: Optional[QPixmap] = index.data(ThumbRole) if self.fit_height else None
+        if pm is None or pm.isNull():
+            return QSize(round(self.size.width() * self.zoom), h)
+        inner = h - 2 * self.PAD
+        return QSize(max(1, round(inner * pm.width() / pm.height())) + 2 * self.PAD, h)
 
     def paint(self, p: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        r = QRectF(option.rect).adjusted(4, 4, -4, -4)
+        r = QRectF(option.rect).adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
         path = QPainterPath()
         path.addRoundedRect(r, 10, 10)
         p.fillPath(path, QColor(theme.CARD))
@@ -769,6 +780,7 @@ class ThumbDelegate(QStyledItemDelegate):
         p.drawPath(path)
         if self.badges:
             seed, badge = index.data(SeedRole), index.data(BadgeRole)
+            p.setClipPath(path)  # a narrow (tall) image's tile can be thinner than its badges
             if seed:
                 self._badge(p, r, seed, bottom=True)
             if badge:
@@ -787,6 +799,49 @@ class ThumbDelegate(QStyledItemDelegate):
         p.drawRoundedRect(box, 5, 5)
         p.setPen(QColor(theme.TEXT_BODY if bottom else theme.ON_ACCENT))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+
+
+class ThumbGrid(QListView):
+    """A list view of ``ThumbDelegate`` tiles that Ctrl+scroll zooms (when its delegate
+    has ``fit_height``), keeping the tile under the cursor in place. Its tiles take
+    each image's width, so they are laid out again whenever a thumbnail arrives."""
+
+    ZOOM_MIN, ZOOM_MAX = 0.5, 1.6
+    zoom_changed = Signal(float)
+
+    def zoom(self) -> float:
+        return self.itemDelegate().zoom
+
+    def set_zoom(self, z: float, anchor: Optional[QPoint] = None) -> None:
+        d = self.itemDelegate()
+        z = max(self.ZOOM_MIN, min(self.ZOOM_MAX, z))
+        if abs(z - d.zoom) < 1e-3:
+            return
+        idx = self.indexAt(anchor) if anchor is not None else QModelIndex()
+        if idx.isValid():
+            r = self.visualRect(idx)
+            fy = (anchor.y() - r.top()) / max(1, r.height())
+        d.zoom = z
+        self.doItemsLayout()
+        if idx.isValid():
+            r = self.visualRect(idx)
+            sb = self.verticalScrollBar()
+            sb.setValue(sb.value() + round(r.top() + fy * r.height() - anchor.y()))
+        self.zoom_changed.emit(z)
+
+    def wheelEvent(self, event) -> None:
+        if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier) or not self.itemDelegate().fit_height:
+            super().wheelEvent(event)
+            return
+        event.accept()
+        steps = event.angleDelta().y() / 120  # touchpads send fractions of a notch
+        if steps:
+            self.set_zoom(self.zoom() * 1.12 ** steps, event.position().toPoint())
+
+    def dataChanged(self, top_left, bottom_right, roles=()) -> None:  # noqa: N802 (Qt API)
+        super().dataChanged(top_left, bottom_right, roles)
+        if self.itemDelegate().fit_height and (not roles or int(ThumbRole) in [int(r) for r in roles]):
+            self.scheduleDelayedItemsLayout()
 
 
 class HistoryFilter(QSortFilterProxyModel):

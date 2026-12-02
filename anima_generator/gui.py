@@ -57,8 +57,8 @@ from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJE
                        effective_settings, load_settings, populate, resolve_names, update_config)
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
-                      ThumbDelegate, ThumbRole, button, display_name, field, icon_button, is_refined, item_badges,
-                      label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
+                      ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
+                      item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
 from .workflow import get_loras, load_workflow
 
 APP_NAME = "anima-generator"
@@ -67,7 +67,7 @@ PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS = range(4)
 FORM_FIELDS = ("diffusion_model", "vae", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
                "upscale_by", "upscale_model", "denoise", "ref_steps")
 NEEDS_LISTS = ("diffusion_model", "vae", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
-THUMB = 192          # size thumbnails are loaded at
+THUMB = 256          # size thumbnails are loaded at (short side; sharp up to the gallery's top zoom)
 HISTORY_LIMIT = 300  # newest images loaded from each folder at startup
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 MAX_SEED = 2**32 - 1
@@ -1091,11 +1091,12 @@ class MainWindow(QMainWindow):
                 b.setAccessibleName(text)
             self.kind_chip.setVisible(not compact and bool(self.kind_chip.text()))
 
-    def _history_view(self, size: QSize, badges: bool, name: str) -> QListView:
-        lv = QListView()
+    def _history_view(self, size: QSize, badges: bool, name: str, fit_height: bool = False) -> ThumbGrid:
+        """A thumbnail list; ``fit_height`` tiles keep each image's aspect ratio (see ThumbDelegate)."""
+        lv = ThumbGrid()
         lv.setObjectName(name)
-        lv.setItemDelegate(ThumbDelegate(size, badges, lv))
-        lv.setUniformItemSizes(True)
+        lv.setItemDelegate(ThumbDelegate(size, badges, lv, fit_height=fit_height))
+        lv.setUniformItemSizes(not fit_height)
         lv.setMovement(QListView.Movement.Static)
         lv.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         lv.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1222,7 +1223,8 @@ class MainWindow(QMainWindow):
         hv.addLayout(chips)
         mv.addWidget(header)
 
-        self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery")
+        self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery", fit_height=True)
+        self.gallery.setToolTip("Ctrl+scroll to zoom")
         self.gallery.setModel(self.proxy)
         self.gallery.setViewMode(QListView.ViewMode.IconMode)
         self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
@@ -2099,6 +2101,7 @@ class MainWindow(QMainWindow):
         self.seed.setText(q.value("seed", "") or "")
         self.upscale.setChecked(q.value("upscale", False, type=bool))
         self.use_image_models.setChecked(q.value("use_image_models", True, type=bool))
+        self.gallery.set_zoom(q.value("gallery/zoom", 1.0, type=float))
         self._update_template_hint()
 
     def closeEvent(self, event) -> None:
@@ -2112,6 +2115,7 @@ class MainWindow(QMainWindow):
         q.setValue("seed", self.seed.text())
         q.setValue("upscale", self.upscale.isChecked())
         q.setValue("use_image_models", self.use_image_models.isChecked())
+        q.setValue("gallery/zoom", self.gallery.zoom())
         self._write_config()
         q.sync()
         if self.fs_view is not None:
