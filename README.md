@@ -58,9 +58,9 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   images made with it; **Full prompt** copies the base prompt with the quality template. **New character**, or
   right-click an image › **New character from image** (prefills its prompt, LoRAs and cover). Images record their
   character, so searching the Gallery for a character's name finds them, and Load settings brings the character back.
-  **Click a character's card** to open its own gallery: its images (by the character recorded in them, wherever
-  they are saved), with **Refined** / txt2img / All tabs, Refined first. Images made with a character, and refines of
-  them, are saved to its `output` folder.
+  **Double-click a character's card** (or press Enter) to open its own gallery: its images (by the character
+  recorded in them, wherever they are saved), with **Refined** / txt2img / All tabs, Refined first. Images made
+  with a character, and refines of them, are saved to its `output` folder.
 - **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
   A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
   running job through `Engine.interrupt()` and clears the queue.

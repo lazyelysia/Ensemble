@@ -1,6 +1,6 @@
 """The Characters page: a roster of characters (cards), the selected character's sheet
 (base prompt to copy, negative, LoRAs, its images, notes) and the editor dialog.
-Clicking a card opens that character's gallery (``open_gallery``, shown by the window).
+Double-clicking a card (or Enter) opens that character's gallery (``open_gallery``, shown by the window).
 
 Characters are folders in the characters folder (see ``characters``); this page reads and
 writes them there, so the CLI's ``--character`` sees the same ones.
@@ -15,8 +15,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from PySide6.QtCore import QModelIndex, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImageReader, QLinearGradient, QPainter,
-                           QPainterPath, QPen, QPixmap, QStandardItem, QStandardItemModel)
+from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImageReader, QKeySequence, QLinearGradient,
+                           QPainter, QPainterPath, QPen, QPixmap, QShortcut, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
                                QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit,
                                QScrollArea, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
@@ -277,9 +277,13 @@ class CharactersPage(QWidget):
         self.roster.customContextMenuRequested.connect(self._roster_menu)
         self.roster.selectionModel().currentChanged.connect(
             lambda cur, _prev: self.select(cur.data(IdRole) if cur.isValid() else None, sync=False))
-        self.roster.clicked.connect(lambda idx: self.open_gallery.emit(idx.data(IdRole)))
-        self.roster.activated.connect(lambda idx: self.open_gallery.emit(idx.data(IdRole)))  # Enter
-        self.roster.setToolTip("Click a character to open its gallery")
+        # A single click only selects (showing the sheet); double-click or Enter opens the gallery.
+        # Not `activated`: some styles fire it on a single click.
+        self.roster.doubleClicked.connect(lambda idx: self.open_gallery.emit(idx.data(IdRole)))
+        for key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            QShortcut(QKeySequence(key), self.roster, self._open_current_gallery,
+                      context=Qt.ShortcutContext.WidgetShortcut)
+        self.roster.setToolTip("Click a character to select it; double-click to open its gallery")
         self.roster_empty = label("No characters yet.\n\nCreate one with New character, or right-click an image "
                                   "and choose New character from image.", 13, "muted", wrap=True)
         self.roster_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -290,6 +294,11 @@ class CharactersPage(QWidget):
         gh.addWidget(self.roster_empty, 1)
         mv.addWidget(holder, 1)
         return main
+
+    def _open_current_gallery(self) -> None:
+        idx = self.roster.currentIndex()
+        if idx.isValid():
+            self.open_gallery.emit(idx.data(IdRole))
 
     def _build_sheet(self) -> QFrame:
         drawer = QFrame()
@@ -413,7 +422,7 @@ class CharactersPage(QWidget):
         v.addWidget(self.images)
         v.addWidget(self.images_empty)
         self.gallery_btn = button("Open gallery", "grid", "small")
-        self.gallery_btn.setToolTip("All of this character's images, refined ones first (or click its card)")
+        self.gallery_btn.setToolTip("All of this character's images, refined ones first (or double-click its card)")
         self.gallery_btn.clicked.connect(lambda: self.selected and self.open_gallery.emit(self.selected))
         v.addWidget(self.gallery_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self.notes_box, v = section("Notes", None)
