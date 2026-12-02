@@ -176,7 +176,7 @@ QLabel#logo { background: @ACCENT; color: @ON_ACCENT; border-radius: 10px; }
 
 QFrame#panel { background: @PANEL; border: none; }
 QFrame#panelFooter { background: @PANEL; border: none; border-top: 1px solid @DIVIDER; }
-QFrame#toolbar { background: @BAR; border: none; border-bottom: 1px solid @LINE; }
+QFrame#toolbar { background: @BAR; border: none; border-top: 1px solid @LINE; }
 QFrame#filmstripBar { background: @BAR; border: none; border-top: 1px solid @LINE; }
 QFrame#galleryHeader { background: @BG; border: none; border-bottom: 1px solid @LINE; }
 QFrame#drawerHeader { background: @PANEL; border: none; border-bottom: 1px solid @DIVIDER; }
