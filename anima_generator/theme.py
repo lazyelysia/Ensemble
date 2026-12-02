@@ -264,6 +264,7 @@ QPushButton[variant="accent"]:hover { background: rgba(45, 212, 191, 38); }
 QPushButton[variant="accent"]:disabled { background: #151a21; color: @DISABLED; border-color: #1f2630; }
 QPushButton[variant="danger"] { background: #241a1d; color: #fca5a5; border-color: #4a2a2e; }
 QPushButton[variant="danger"]:hover { background: #2f1f23; }
+QPushButton[variant="danger"]:disabled { background: #151a21; color: @DISABLED; border-color: #1f2630; }
 QPushButton[variant="small"] { min-height: 28px; padding: 0 10px; font-size: 12px; }
 QPushButton[variant="chip"] { background: transparent; color: @TEXT2; border: 1px solid @INPUT_BORDER; border-radius: 15px;
     min-height: 30px; padding: 0 12px; font-size: 12px; }

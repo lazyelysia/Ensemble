@@ -7,14 +7,16 @@ import html
 import math
 import re
 import threading
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import (QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel,
-                            Qt, QThreadPool, QTimer, Signal)
+from PySide6.QtCore import (QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QObject, QPersistentModelIndex,
+                            QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer,
+                            Signal)
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
@@ -1008,11 +1010,15 @@ class ThumbDelegate(QStyledItemDelegate):
     is ``size``'s height times ``zoom`` and as wide as the image's own aspect ratio needs,
     so the whole image shows (``size`` is used until the thumbnail has loaded); with
     ``feed_width`` set too, every tile is that wide and as tall as its image needs.
-    Given a ``hires`` cache, tiles bigger than their thumbnail draw a sharp copy."""
+    Given a ``hires`` cache, tiles bigger than their thumbnail draw a sharp copy. With an
+    ``action`` (icon name, colour), a hovered tile shows that icon as a button in its
+    bottom right corner (``ThumbGrid`` handles the click)."""
 
     PAD = 4  # gap between a tile's cell and its rounded frame
+    ACTION = 30  # the hover button's size
 
-    def __init__(self, size: QSize, badges: bool = False, parent=None, fit_height: bool = False) -> None:
+    def __init__(self, size: QSize, badges: bool = False, parent=None, fit_height: bool = False,
+                 action: Optional[Tuple[str, str]] = None) -> None:
         super().__init__(parent)
         self.size = size
         self.badges = badges
@@ -1020,6 +1026,19 @@ class ThumbDelegate(QStyledItemDelegate):
         self.zoom = 1.0
         self.feed_width = 0
         self.hires: Optional[HiResCache] = None
+        self.action = action
+        self.hot = QPersistentModelIndex()  # the tile whose hover button the cursor is on
+
+    def action_rect(self, cell: QRect) -> QRectF:
+        """The hover button of the tile in ``cell`` (empty without an ``action``)."""
+        if self.action is None:
+            return QRectF()
+        r = QRectF(cell).adjusted(self.PAD, self.PAD, -self.PAD, -self.PAD)
+        s = min(self.ACTION, r.width() - 12, r.height() - 12)
+        if s < 16:
+            return QRectF()
+        m = 8 if s >= 24 else 4
+        return QRectF(r.right() - m - s, r.bottom() - m - s, s, s)
 
     def sizeHint(self, option, index) -> QSize:
         pm: Optional[QPixmap] = index.data(ThumbRole) if self.fit_height else None
@@ -1079,7 +1098,22 @@ class ThumbDelegate(QStyledItemDelegate):
                 self._badge(p, r, seed, bottom=True)
             if badge:
                 self._badge(p, r, badge, bottom=False)
+            p.setClipping(False)
+        if self.action is not None and hover:
+            self._action_button(p, self.action_rect(option.rect), self.hot == index)
         p.restore()
+
+    def _action_button(self, p: QPainter, box: QRectF, hot: bool) -> None:
+        if box.isEmpty():
+            return
+        name, color = self.action
+        c = QColor(color)
+        p.setPen(QPen(c, 1) if hot else Qt.PenStyle.NoPen)
+        p.setBrush(QColor(c.red(), c.green(), c.blue(), 60) if hot else QColor(11, 14, 18, 205))
+        p.drawRoundedRect(box, 8, 8)
+        px = max(12, round(box.width() * 0.56))
+        pm = theme.pixmap(name, color, px, 2.0)
+        p.drawPixmap(QRectF(box.center().x() - px / 2, box.center().y() - px / 2, px, px), pm, QRectF(pm.rect()))
 
     @staticmethod
     def _badge(p: QPainter, r: QRectF, text: str, bottom: bool) -> None:
@@ -1100,13 +1134,153 @@ class ThumbGrid(QListView):
     has ``fit_height``), keeping the tile under the cursor in place. Its tiles take
     each image's width, so they are laid out again whenever a thumbnail arrives. Zoomed
     in until a 1152×896 image fills the width, it becomes a feed: one image per row,
-    every one the view's width."""
+    every one the view's width.
+
+    With extended selection, Shift+click and Shift+arrows select a run of tiles in list
+    order from the last one picked (Qt's icon mode would select a screen rectangle), and
+    Ctrl+Shift adds the run to the selection."""
 
     ZOOM_MIN = 0.5
     FEED = 100.0              # zoom setting that means "feed", however wide the view is
     FEED_ASPECT = 1152 / 896  # the image shape whose filling the width starts the feed
     SCROLL_STEP = 40          # px per scroll step (a wheel notch is usually 3 steps)
     zoom_changed = Signal(float)
+    action_clicked = Signal(QModelIndex)  # a tile's hover button (see ThumbDelegate.action)
+    delete_pressed = Signal()             # the Delete key
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._pressed_action = QPersistentModelIndex()
+        self._action_clicked_at = 0.0  # monotonic time, so the click's double-click doesn't open the next tile
+        self._swallow_release = False
+        self._anchor = QPersistentModelIndex()  # where a Shift range starts: the last tile picked
+        self._ranging = False
+
+    def currentChanged(self, current, previous) -> None:  # noqa: N802 (Qt API)
+        super().currentChanged(current, previous)
+        if not self._ranging:
+            self._anchor = QPersistentModelIndex(current)
+
+    def _select_range(self, to: QModelIndex, keep: bool) -> None:
+        anchor = QModelIndex(self._anchor) if self._anchor.isValid() else to
+        lo, hi = sorted((anchor.row(), to.row()))
+        m, sel = self.model(), self.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag
+        self._ranging = True
+        try:
+            sel.select(QItemSelection(m.index(lo, 0, to.parent()), m.index(hi, 0, to.parent())),
+                       flags.Select if keep else flags.ClearAndSelect)
+            sel.setCurrentIndex(to, flags.NoUpdate)
+        finally:
+            self._ranging = False
+        self.scrollTo(to)
+
+    def _extended(self) -> bool:
+        return self.selectionMode() == QListView.SelectionMode.ExtendedSelection
+
+    def _action_at(self, pos: QPoint) -> QModelIndex:
+        """The tile whose hover button is under ``pos`` (invalid if none)."""
+        idx = self.indexAt(pos)
+        if idx.isValid() and self.itemDelegate().action_rect(self.visualRect(idx)).contains(QPointF(pos)):
+            return idx
+        return QModelIndex()
+
+    def _set_hot(self, idx: QModelIndex) -> None:
+        d = self.itemDelegate()
+        if QPersistentModelIndex(idx) == d.hot:
+            return
+        for old in (d.hot, idx):
+            if old.isValid():
+                self.viewport().update(self.visualRect(QModelIndex(old)))
+        d.hot = QPersistentModelIndex(idx)
+        if idx.isValid():
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.itemDelegate().action is not None:
+            self._set_hot(self._action_at(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._set_hot(QModelIndex())
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        idx = self._action_at(event.position().toPoint()) if event.button() == Qt.MouseButton.LeftButton else None
+        if idx is not None and idx.isValid():
+            self._pressed_action = QPersistentModelIndex(idx)
+            event.accept()
+            return
+        mods = event.modifiers()
+        idx = self.indexAt(event.position().toPoint())
+        if (event.button() == Qt.MouseButton.LeftButton and idx.isValid() and self._extended()
+                and mods & Qt.KeyboardModifier.ShiftModifier):
+            event.accept()
+            self._select_range(idx, keep=bool(mods & Qt.KeyboardModifier.ControlModifier))
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        pressed, self._pressed_action = self._pressed_action, QPersistentModelIndex()
+        swallow, self._swallow_release = self._swallow_release, False
+        if pressed.isValid() or swallow:
+            event.accept()
+            if pressed.isValid() and QPersistentModelIndex(self._action_at(event.position().toPoint())) == pressed:
+                self._action_clicked_at = time.monotonic()
+                self._set_hot(QModelIndex())
+                self.action_clicked.emit(QModelIndex(pressed))
+            return
+        super().mouseReleaseEvent(event)
+
+    def _just_clicked_action(self) -> bool:
+        return time.monotonic() - self._action_clicked_at < QApplication.doubleClickInterval() / 1000
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._action_at(event.position().toPoint()).isValid() or self._just_clicked_action():
+            event.accept()
+            self._swallow_release = True
+            return
+        super().mouseDoubleClickEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Delete and not event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier:
+            event.accept()
+            self.delete_pressed.emit()
+            return
+        mods = event.modifiers()
+        move = self._MOVES.get(event.key())
+        if move is not None and self._extended() and mods & Qt.KeyboardModifier.ShiftModifier:
+            to = self.moveCursor(move, mods)
+            if to.isValid():
+                event.accept()
+                self._select_range(to, keep=bool(mods & Qt.KeyboardModifier.ControlModifier))
+                return
+        super().keyPressEvent(event)
+
+    _MOVES = {Qt.Key.Key_Left: QListView.CursorAction.MoveLeft, Qt.Key.Key_Right: QListView.CursorAction.MoveRight,
+              Qt.Key.Key_Up: QListView.CursorAction.MoveUp, Qt.Key.Key_Down: QListView.CursorAction.MoveDown,
+              Qt.Key.Key_Home: QListView.CursorAction.MoveHome, Qt.Key.Key_End: QListView.CursorAction.MoveEnd,
+              Qt.Key.Key_PageUp: QListView.CursorAction.MovePageUp,
+              Qt.Key.Key_PageDown: QListView.CursorAction.MovePageDown}
+
+    def selected_rows(self) -> List[QModelIndex]:
+        """The selected tiles in view order, or the current one if none is selected."""
+        rows = sorted(self.selectionModel().selectedIndexes(), key=lambda i: i.row())
+        if not rows and self.currentIndex().isValid():
+            rows = [self.currentIndex()]
+        return rows
+
+    def make_wall(self) -> None:
+        """Lay the tiles out in wrapping rows that scroll vertically by pixel (the Gallery grid)."""
+        self.setViewMode(QListView.ViewMode.IconMode)
+        self.setResizeMode(QListView.ResizeMode.Adjust)
+        self.setMovement(QListView.Movement.Static)
+        self.setWrapping(True)
+        self.setSpacing(4)
+        self.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
 
     def enable_hires(self) -> None:
         """Draw tiles bigger than their thumbnails from sharp copies of the images."""

@@ -15,8 +15,12 @@ own (QSettings).
 
 Layout: an icon rail switches between Generate (settings | viewer with a filmstrip |
 details and queue), Characters (``gui_characters``), Gallery (searchable grid |
-details) and Settings (``gui_settings``). Clicking a character opens the Gallery page
-scoped to it (its images, Refined first). The look lives in ``theme`` and ``widgets``.
+details), Settings (``gui_settings``) and Recently deleted (``gui_trash``). Clicking a
+character opens the Gallery page scoped to it (its images, Refined first). The look lives
+in ``theme`` and ``widgets``.
+
+Deleting an image (its hover button in the Gallery, or Delete on the selected ones) moves
+it to the trash folder (``trash``); the Recently deleted page restores it or deletes it for good.
 
 Images are saved to the output folder, or a character's own ``output`` folder for images
 made with one; the history (filmstrip and gallery) shows all of those folders.
@@ -52,6 +56,7 @@ from .characters import Character
 from .engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_settings import DEFAULT_PATHS, SettingsPage
+from .gui_trash import TrashPage
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
                        effective_settings, load_settings, populate, resolve_names, update_config)
@@ -59,10 +64,11 @@ from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
+from .trash import Trash
 from .workflow import get_loras, load_workflow
 
 APP_NAME = "anima-generator"
-PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS = range(4)
+PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
 # Settings fields the Generate form edits (and saves to the config file).
 FORM_FIELDS = ("diffusion_model", "vae", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
                "upscale_by", "upscale_model", "denoise", "ref_steps")
@@ -393,6 +399,7 @@ class MainWindow(QMainWindow):
         self._connect_autosave()
         self._restore()
         self._scan_history()
+        self.trash_page.reload()
         self.characters_page.set_folder(characters.characters_dir(self.raw))
         self._set_character(self.qs.value("character", "") or None, quiet=True)
 
@@ -563,6 +570,7 @@ class MainWindow(QMainWindow):
         act("Show Characters", lambda: self._show_page(PAGE_CHARACTERS), ["Ctrl+2"])
         act("Show Gallery", lambda: self._show_page(PAGE_GALLERY), ["Ctrl+3"])
         act("Show Settings", lambda: self._show_page(PAGE_SETTINGS), ["Ctrl+,"])
+        act("Show Recently deleted", lambda: self._show_page(PAGE_TRASH), ["Ctrl+4"])
         act("Fullscreen", self._toggle_fullscreen, ["F11"])
         act("Save image as…", self._save_as, [QKeySequence.StandardKey.SaveAs])
 
@@ -588,6 +596,10 @@ class MainWindow(QMainWindow):
         self.settings_page.open_config.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_file))))
         self.pages.addWidget(self.settings_page)
+        self.trash_page = TrashPage(Trash(), self._load_thumbs, lambda: self.out_dir)
+        self.trash_page.restored.connect(self._restored_from_trash)
+        self.trash_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        self.pages.addWidget(self.trash_page)
         h.addWidget(self._build_rail())
         h.addWidget(self.pages, 1)
         self.setCentralWidget(root)
@@ -637,6 +649,9 @@ class MainWindow(QMainWindow):
             b.setCheckable(True)
             self.nav.addButton(b, i)
         v.addStretch(1)
+        b = rail_button("trash", "Recently deleted (Ctrl+4)")
+        b.setCheckable(True)
+        self.nav.addButton(b, PAGE_TRASH)
         b = rail_button("sliders", "Settings (Ctrl+,)")
         b.setCheckable(True)
         self.nav.addButton(b, PAGE_SETTINGS)
@@ -651,6 +666,8 @@ class MainWindow(QMainWindow):
         self.lightbox.close_box()
         if i == PAGE_GALLERY:
             self._set_gallery_character(None)
+        elif i == PAGE_TRASH:
+            self.trash_page.refresh_ages()
         self.pages.setCurrentIndex(i)
         self.nav.button(i).setChecked(True)
         if i == PAGE_GALLERY and self.current_path:
@@ -1072,7 +1089,8 @@ class MainWindow(QMainWindow):
         self.strip.setWrapping(False)
         self.strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.strip.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.strip.selectionModel().currentChanged.connect(lambda cur, _prev: self._on_view_current(cur))
+        self.strip.selectionModel().currentChanged.connect(
+            lambda cur, _prev: self._on_view_current(cur, self.strip))
         sl.addWidget(self.strip)
         v.addWidget(strip_bar)
         return col
@@ -1093,12 +1111,15 @@ class MainWindow(QMainWindow):
                 b.setAccessibleName(text)
             self.kind_chip.setVisible(not compact and bool(self.kind_chip.text()))
 
-    def _history_view(self, size: QSize, badges: bool, name: str, fit_height: bool = False) -> ThumbGrid:
+    def _history_view(self, size: QSize, badges: bool, name: str, fit_height: bool = False,
+                      trash_button: bool = False) -> ThumbGrid:
         """A thumbnail list; ``fit_height`` tiles keep each image's aspect ratio (see ThumbDelegate).
-        Double-click opens the image in the lightbox."""
+        Double-click opens the image in the lightbox; Delete moves the selected images to the
+        trash, as does a hovered tile's ``trash_button``."""
         lv = ThumbGrid()
         lv.setObjectName(name)
-        lv.setItemDelegate(ThumbDelegate(size, badges, lv, fit_height=fit_height))
+        lv.setItemDelegate(ThumbDelegate(size, badges, lv, fit_height=fit_height,
+                                         action=("trash", theme.RED) if trash_button else None))
         lv.setUniformItemSizes(not fit_height)
         lv.setMovement(QListView.Movement.Static)
         lv.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -1107,6 +1128,8 @@ class MainWindow(QMainWindow):
         lv.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         lv.customContextMenuRequested.connect(lambda pos: self._view_menu(lv, pos))
         lv.doubleClicked.connect(self._open_lightbox)
+        lv.delete_pressed.connect(lambda: self.trash_images(self._view_paths(lv, lv.selected_rows())))
+        lv.action_clicked.connect(lambda idx: self.trash_images(self._view_paths(lv, [idx])))
         return lv
 
     def _build_side_panel(self) -> QFrame:
@@ -1226,18 +1249,16 @@ class MainWindow(QMainWindow):
         hv.addLayout(chips)
         mv.addWidget(header)
 
-        self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery", fit_height=True)
-        self.gallery.setToolTip("Ctrl+scroll to zoom; zoom in far enough for one image per row")
+        self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery", fit_height=True,
+                                          trash_button=True)
+        self.gallery.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.gallery.setToolTip("Ctrl+click or Shift+click to select several, Delete to move them to the trash; "
+                                "Ctrl+scroll to zoom")
         self.gallery.enable_hires()
         self.gallery.setModel(self.proxy)
-        self.gallery.setViewMode(QListView.ViewMode.IconMode)
-        self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
-        self.gallery.setWrapping(True)
-        self.gallery.setSpacing(4)
-        self.gallery.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.gallery.make_wall()
         self.gallery.selectionModel().currentChanged.connect(
-            lambda cur, _prev: self._on_view_current(self.proxy.mapToSource(cur)))
+            lambda cur, _prev: self._on_view_current(self.proxy.mapToSource(cur), self.gallery))
         self.gallery_empty = label("", 13, "muted", wrap=True)
         self.gallery_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.gallery_empty.hide()
@@ -1891,6 +1912,7 @@ class MainWindow(QMainWindow):
     def _on_thumb(self, path: str, image: QImage, params: str, char: str) -> None:
         item = self.items.get(path)
         if item is None:
+            self.trash_page.set_thumb(path, image)
             return
         self._set_params(item, (params, char))
         if not image.isNull():
@@ -1910,7 +1932,9 @@ class MainWindow(QMainWindow):
         first = params.strip().split("\n", 1)[0][:200] if params else ""
         item.setToolTip(f"{Path(path).name}\n{first}".rstrip())
 
-    def _add_item(self, path: Path, front: bool = False, params: Optional[tuple] = None) -> QStandardItem:
+    def _add_item(self, path: Path, front: bool = False, params: Optional[tuple] = None,
+                  row: Optional[int] = None) -> QStandardItem:
+        """Add (or move) an image to the history: at the end, the front or ``row``."""
         key = str(path)
         if key in self.items:
             item = self.history.takeRow(self.items[key].row())[0]
@@ -1922,8 +1946,8 @@ class MainWindow(QMainWindow):
             self.items[key] = item
         if params is not None:
             self._set_params(item, params)
-        if front:
-            self.history.insertRow(0, item)
+        if front or row is not None:
+            self.history.insertRow(0 if front else row, item)
         else:
             self.history.appendRow(item)
         self._update_counts()
@@ -1936,6 +1960,68 @@ class MainWindow(QMainWindow):
         self._load_thumbs(paths)
         if paths:
             self._set_current(str(paths[0]))
+
+    # deleting: images go to the trash (the Recently deleted page) and come back from it
+    def trash_images(self, paths: List[str]) -> None:
+        paths = [p for p in dict.fromkeys(paths) if p in self.items]
+        if not paths:
+            return
+        gone = set(paths)
+        nxt = self.current_path
+        if self.current_path in gone:  # the next image in the list being browsed, else the one before
+            model, row = self._browse_position()
+            order = [model.index(r, 0).data(PathRole) for r in range(model.rowCount())]
+            nxt = next((p for p in order[row + 1:] if p not in gone), None) if row >= 0 else None
+            if nxt is None and row >= 0:
+                nxt = next((p for p in reversed(order[:row]) if p not in gone), None)
+        try:
+            moved = self.trash_page.trash.move_in([Path(p) for p in paths])
+        except OSError as e:
+            QMessageBox.warning(self, "Move to trash", f"Couldn't move the image to the trash:\n{e}")
+            return
+        self._syncing = True  # the views' current moves as rows go; pick the next one once, below
+        try:
+            added = []
+            for src, entry in moved:
+                item = self.items.pop(str(src))
+                added.append((entry, item.data(ThumbRole)))
+                self.history.removeRow(item.row())
+        finally:
+            self._syncing = False
+        self.trash_page.add(added)
+        self.characters_page.history_changed()
+        self._update_counts()
+        if self.current_path not in self.items:
+            if nxt not in self.items:  # it couldn't be moved after all
+                nxt = self.current_path if self.current_path in self.items else None
+            self._set_current(nxt)
+        n, skipped = len(moved), len(paths) - len(moved)
+        msg = f"Moved {n} image{'s' if n != 1 else ''} to Recently deleted"
+        self.statusBar().showMessage(msg + (f"; {skipped} couldn't be moved" if skipped else ""), 6000)
+
+    def _restored_from_trash(self, restored: list) -> None:
+        """``restored``: [(path, thumbnail or None)] put back by the Recently deleted page;
+        each goes back in the history where its date puts it."""
+        def mtime(p: str) -> float:
+            try:
+                return Path(p).stat().st_mtime
+            except OSError:
+                return 0.0
+        times = [mtime(self.history.index(r, 0).data(PathRole)) for r in range(self.history.rowCount())]
+        missing = []
+        for path, pm in restored:
+            t = mtime(path)
+            row = next((r for r, other in enumerate(times) if other < t), len(times))
+            times.insert(row, t)
+            item = self._add_item(Path(path), params=read_params(Path(path)), row=row)
+            if pm is not None and not pm.isNull():
+                item.setData(pm, ThumbRole)
+            else:
+                missing.append(Path(path))
+        self._load_thumbs(missing)
+        self.characters_page.history_changed()
+        if self.current_path is None and restored:
+            self._set_current(restored[0][0])
 
     def _update_counts(self) -> None:
         n = self.history.rowCount()
@@ -1951,17 +2037,22 @@ class MainWindow(QMainWindow):
             mine = sum(1 for row in range(n) if self.history.index(row, 0).data(CharacterRole) == c.id)
             self.gallery_sub.setText(f"{mine} image{'s' if mine != 1 else ''} · {c.output_dir()}")
 
-    # selection: one current image, mirrored in the filmstrip and the gallery grid
-    def _on_view_current(self, src_index: QModelIndex) -> None:
+    # selection: one current image, mirrored in the filmstrip and the gallery grid (where
+    # Ctrl / Shift+click select several around it)
+    def _on_view_current(self, src_index: QModelIndex, origin: QListView) -> None:
         if not self._syncing:
-            self._set_current(src_index.data(PathRole) if src_index.isValid() else None)
+            self._set_current(src_index.data(PathRole) if src_index.isValid() else None, origin)
 
-    def _set_current(self, path: Optional[str]) -> None:
+    def _set_current(self, path: Optional[str], origin: Optional[QListView] = None) -> None:
+        """Make ``path`` the current image and select it alone in the views, except in
+        ``origin``, the view the user picked it in, which keeps its own selection."""
         item = self.items.get(path) if path else None
         self._syncing = True
         try:
             for view, idx in ((self.strip, item.index() if item else QModelIndex()),
                               (self.gallery, self.proxy.mapFromSource(item.index()) if item else QModelIndex())):
+                if view is origin:
+                    continue
                 sel = view.selectionModel()
                 if idx.isValid():
                     sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
@@ -2031,13 +2122,22 @@ class MainWindow(QMainWindow):
         for b in (self.load_btn, self.g_use_btn, self.open_btn, self.copy_img_btn, self.reveal_btn, self.zoom_btn):
             b.setEnabled(has)
 
-    def _view_menu(self, view: QListView, pos) -> None:
+    def _view_menu(self, view: ThumbGrid, pos) -> None:
         idx = view.indexAt(pos)
+        targets: List[str] = []
         if idx.isValid():
-            src = self.proxy.mapToSource(idx) if view is self.gallery else idx
-            self._set_current(src.data(PathRole))
+            sel = view.selectionModel()
+            if not sel.isSelected(idx):
+                sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            elif idx != view.currentIndex():  # keep the selection; show the clicked image
+                sel.setCurrentIndex(idx, QItemSelectionModel.SelectionFlag.NoUpdate)
+            targets = self._view_paths(view, view.selected_rows())
         if self.current_path:
-            self._image_menu(view.viewport().mapToGlobal(pos))
+            self._image_menu(view.viewport().mapToGlobal(pos), trash=targets)
+
+    def _view_paths(self, view: QListView, rows: List[QModelIndex]) -> List[str]:
+        """The image paths of ``rows`` of ``view`` (the filmstrip or the gallery grid)."""
+        return [(self.proxy.mapToSource(i) if view is self.gallery else i).data(PathRole) for i in rows if i.isValid()]
 
     def _wire_canvas(self, canvas: ImageCanvas) -> None:
         canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -2045,8 +2145,11 @@ class MainWindow(QMainWindow):
         canvas.fullscreen_requested.connect(self._toggle_fullscreen)
         canvas.step_requested.connect(self._step_current)
 
-    def _image_menu(self, global_pos, canvas: Optional[ImageCanvas] = None) -> None:
+    def _image_menu(self, global_pos, canvas: Optional[ImageCanvas] = None,
+                    trash: Optional[List[str]] = None) -> None:
+        """``trash``: the images "Move to trash" moves (default: the current one)."""
         path = self.current_path
+        trash = trash or ([path] if path else [])
         m = QMenu(canvas or self)
         if path:
             m.addAction("Open in image viewer", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(path)))
@@ -2069,6 +2172,12 @@ class MainWindow(QMainWindow):
             m.addAction("Copy path", lambda: QGuiApplication.clipboard().setText(path))
             m.addAction("Open containing folder",
                         lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(path).parent))))
+            m.addSeparator()
+            n = len(trash)
+            a = m.addAction(theme.icon("trash", theme.RED, size=16), f"Move {n} images to trash" if n > 1 else
+                            "Move to trash", lambda: self.trash_images(trash))
+            a.setShortcut(QKeySequence(QKeySequence.StandardKey.Delete))
+            a.setShortcutVisibleInContextMenu(True)
             m.addSeparator()
         m.addAction("Open image…", self.open_image)
         m.exec(global_pos)
