@@ -58,6 +58,9 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   images made with it; **Full prompt** copies the base prompt with the quality template. **New character**, or
   right-click an image › **New character from image** (prefills its prompt, LoRAs and cover). Images record their
   character, so searching the Gallery for a character's name finds them, and Load settings brings the character back.
+  **Click a character's card** to open its own gallery: its images (by the character recorded in them, wherever
+  they are saved), with **Refined** / txt2img / All tabs, Refined first. Images made with a character, and refines of
+  them, are saved to its `output` folder.
 - **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
   A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
   running job through `Engine.interrupt()` and clears the queue.
@@ -67,7 +70,7 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 - **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template and its
   character's base prompt stripped), character, negative, seed, model, LoRAs and, for txt2img images, size, steps
   and CFG into the form.
-- History shows the output folder, newest first. Drop images onto the window, or use Open image, to add others.
+- History shows the output folder and the characters' output folders, newest first. Drop images onto the window, or use Open image, to add others.
   Double-click a thumbnail to open the file. In the viewer, scroll to zoom (about the cursor), drag to pan,
   middle-click to toggle fit / 100%; keys `+` `-`, `0` fit, `1` actual pixels (100% = one image pixel per screen
   pixel), `←` `→` previous / next. The zoom button below the image has presets. Double-click the image (or F11) for
@@ -124,7 +127,16 @@ checkpoint loader carried CLIP. If no LoRAs are set, the workflow's own LoRA nod
 
 ## Characters
 
-A character is one TOML file in the characters folder; the file name is its id (kept when it is renamed):
+A character is a folder in the characters folder; the folder name is its id (kept when it is renamed):
+
+```
+characters/nyx/character.toml   # below
+characters/nyx/cover.jpg        # its cover; the GUI stores a downscaled copy here
+characters/nyx/output/          # images generated with it (-o overrides)
+```
+
+Characters saved the older way (`characters/nyx.toml` and `nyx.jpg`) are moved into folders when the folder is
+loaded. `character.toml`:
 
 ```toml
 name = "Nyx"
@@ -133,7 +145,7 @@ tags = ["original", "courier"]
 prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
 negative = "blonde hair"            # added to the negative prompt
 loras = ["nyx-lora:0.8"]        # go first in the LoRA chain
-cover = "nyx.jpg"                   # in the same folder; the GUI stores a downscaled copy
+cover = "cover.jpg"                 # optional: in the same folder, or an absolute path
 notes = '''
 Works best at 0.7-0.85.'''
 ```
@@ -141,7 +153,8 @@ Works best at 0.7-0.85.'''
 `-C NAME` (id or name, a unique prefix is enough) generates with it (`characters.compose`): the prompt becomes
 `<character prompt>, <prompt>, <pos template>`, its negative is appended to the negative, and its LoRAs are put in
 front of the chain (a LoRA in both keeps the character's strength). With `-i`, `-C` needs a prompt. Images made with
-a character carry its id in a `character` PNG text chunk, which `-i` refines keep.
+a character carry its id in a `character` PNG text chunk, which `-i` refines keep; both are saved to the
+character's `output` folder unless `-o` is given.
 
 ## img2img / upscale
 

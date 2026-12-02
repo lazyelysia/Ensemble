@@ -1,7 +1,8 @@
 """The Characters page: a roster of characters (cards), the selected character's sheet
 (base prompt to copy, negative, LoRAs, its images, notes) and the editor dialog.
+Clicking a card opens that character's gallery (``open_gallery``, shown by the window).
 
-Characters are files in the characters folder (see ``characters``); this page reads and
+Characters are folders in the characters folder (see ``characters``); this page reads and
 writes them there, so the CLI's ``--character`` sees the same ones.
 """
 
@@ -182,6 +183,7 @@ def code_label() -> QLabel:
 # ====================================================================== page
 class CharactersPage(QWidget):
     generate_with = Signal(str)   # character id
+    open_gallery = Signal(str)    # character id
     open_image = Signal(str)      # image path
     status = Signal(str)
     changed = Signal()            # characters added, edited or removed
@@ -275,7 +277,9 @@ class CharactersPage(QWidget):
         self.roster.customContextMenuRequested.connect(self._roster_menu)
         self.roster.selectionModel().currentChanged.connect(
             lambda cur, _prev: self.select(cur.data(IdRole) if cur.isValid() else None, sync=False))
-        self.roster.doubleClicked.connect(lambda idx: self.generate_with.emit(idx.data(IdRole)))
+        self.roster.clicked.connect(lambda idx: self.open_gallery.emit(idx.data(IdRole)))
+        self.roster.activated.connect(lambda idx: self.open_gallery.emit(idx.data(IdRole)))  # Enter
+        self.roster.setToolTip("Click a character to open its gallery")
         self.roster_empty = label("No characters yet.\n\nCreate one with New character, or right-click an image "
                                   "and choose New character from image.", 13, "muted", wrap=True)
         self.roster_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -345,7 +349,7 @@ class CharactersPage(QWidget):
         acts = QHBoxLayout()
         acts.setSpacing(8)
         self.gen_btn = button("Generate with", "sparkles", "primary", icon_color=theme.ON_ACCENT)
-        self.gen_btn.setToolTip("Make this the active character and go to Generate (or double-click its card)")
+        self.gen_btn.setToolTip("Make this the active character and go to Generate")
         self.gen_btn.clicked.connect(lambda: self.selected and self.generate_with.emit(self.selected))
         full = button("Full prompt", "copy")
         full.setToolTip("Copy the base prompt with the quality template appended, ready to paste elsewhere")
@@ -408,6 +412,10 @@ class CharactersPage(QWidget):
                                   wrap=True)
         v.addWidget(self.images)
         v.addWidget(self.images_empty)
+        self.gallery_btn = button("Open gallery", "grid", "small")
+        self.gallery_btn.setToolTip("All of this character's images, refined ones first (or click its card)")
+        self.gallery_btn.clicked.connect(lambda: self.selected and self.open_gallery.emit(self.selected))
+        v.addWidget(self.gallery_btn, 0, Qt.AlignmentFlag.AlignLeft)
         self.notes_box, v = section("Notes", None)
         self.notes = label("", 13, "secondary", wrap=True)
         self.notes.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -592,9 +600,8 @@ class CharactersPage(QWidget):
                 c = chars.set_cover(c, Path(dlg.cover_source), self.folder)
             elif dlg.cover_removed:
                 old = self.get(c.id)
-                stored = old.cover_path() if old else None
-                if stored and stored.parent == self.folder and stored.stem == c.id:
-                    stored.unlink(missing_ok=True)
+                if old:
+                    chars.remove_cover(old)
                 c = dataclasses.replace(c, cover=None)
             c = chars.save(c, self.folder)
         except OSError as e:
@@ -608,8 +615,8 @@ class CharactersPage(QWidget):
         if c is None:
             return
         box = QMessageBox(QMessageBox.Icon.Question, "Delete character",
-                          f"Delete {c.name}?\n\nThis removes {c.path.name if c.path else 'its file'} and its cover. "
-                          "Images made with it are kept.", parent=self)
+                          f"Delete {c.name}?\n\nThis removes {c.id}/{chars.FILE} and its cover. Images made "
+                          f"with it are kept (in {c.id}/{chars.OUTPUT}).", parent=self)
         box.addButton("Delete", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.exec()
@@ -649,6 +656,7 @@ class CharactersPage(QWidget):
         if c is None:
             return
         m = QMenu(self)
+        m.addAction("Open gallery", lambda: self.open_gallery.emit(c.id))
         m.addAction("Generate with", lambda: self.generate_with.emit(c.id))
         m.addAction("Edit…", lambda: self.edit(c.id))
         m.addAction("Duplicate…", lambda: self.duplicate(c.id))
@@ -665,6 +673,7 @@ class CharactersPage(QWidget):
                                               self.status.emit("Copied --character " + c.id)))
         if c.path:
             m.addAction("Open file", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(c.path))))
+            m.addAction("Open folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(c.folder))))
         m.addSeparator()
         m.addAction("Delete…", lambda: self.delete(c.id))
         m.exec(pos)

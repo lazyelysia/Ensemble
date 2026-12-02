@@ -791,18 +791,29 @@ class ThumbDelegate(QStyledItemDelegate):
 
 class HistoryFilter(QSortFilterProxyModel):
     """Gallery filter: search words (all must appear in the file name or its stored
-    parameters) and a mode: 0 all, 1 txt2img, 2 refined, 3 with LoRAs."""
+    parameters), a mode (0 all, 1 txt2img, 2 refined, 3 with LoRAs) and optionally a
+    character (only images made with it)."""
+
+    ALL, TXT2IMG, REFINED, WITH_LORAS = range(4)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._words: List[str] = []
         self._mode = 0
+        self._character: Optional[str] = None
 
     def set_query(self, text: str) -> None:
         self._refilter(lambda: setattr(self, "_words", text.lower().split()))
 
     def set_mode(self, mode: int) -> None:
         self._refilter(lambda: setattr(self, "_mode", mode))
+
+    def set_character(self, cid: Optional[str]) -> None:
+        self._refilter(lambda: setattr(self, "_character", cid))
+
+    @property
+    def mode(self) -> int:
+        return self._mode
 
     def _refilter(self, change) -> None:
         if hasattr(self, "beginFilterChange"):  # Qt 6.10+
@@ -815,6 +826,8 @@ class HistoryFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802 (Qt API)
         idx = self.sourceModel().index(row, 0, parent)
+        if self._character is not None and idx.data(CharacterRole) != self._character:
+            return False
         path = idx.data(PathRole) or ""
         params = idx.data(ParamsRole) or ""
         if self._mode:

@@ -15,7 +15,11 @@ own (QSettings).
 
 Layout: an icon rail switches between Generate (settings | viewer with a filmstrip |
 details and queue), Characters (``gui_characters``), Gallery (searchable grid |
-details) and Settings (``gui_settings``). The look lives in ``theme`` and ``widgets``.
+details) and Settings (``gui_settings``). Clicking a character opens the Gallery page
+scoped to it (its images, Refined first). The look lives in ``theme`` and ``widgets``.
+
+Images are saved to the output folder, or a character's own ``output`` folder for images
+made with one; the history (filmstrip and gallery) shows all of those folders.
 """
 
 from __future__ import annotations
@@ -64,7 +68,7 @@ FORM_FIELDS = ("diffusion_model", "vae", "loras", "width", "height", "steps", "c
                "upscale_by", "upscale_model", "denoise", "ref_steps")
 NEEDS_LISTS = ("diffusion_model", "vae", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
 THUMB = 192          # size thumbnails are loaded at
-HISTORY_LIMIT = 300
+HISTORY_LIMIT = 300  # newest images loaded from each folder at startup
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 MAX_SEED = 2**32 - 1
 ASPECTS = (("1:1", 1024, 1024), ("7:9", 896, 1152), ("2:3", 832, 1216), ("16:9", 1344, 768))
@@ -360,6 +364,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._read_config(report=False)
         self.character: Optional[Character] = None
+        self.gallery_char: Optional[str] = None  # the Gallery page shows only this character's images
         self.ready = False
         self.busy = False
         self.queued = 0
@@ -454,9 +459,10 @@ class MainWindow(QMainWindow):
             self.settings_page.set_saved("error", self.config_error or "")
             return
         self._apply_to_form()
-        if characters.characters_dir(self.raw) != old_chars:
+        new_chars = characters.characters_dir(self.raw) != old_chars
+        if new_chars:
             self.characters_page.set_folder(characters.characters_dir(self.raw))
-        if self.out_dir != old_out:
+        if self.out_dir != old_out or new_chars:
             self._output_dir_changed()
         self.statusBar().showMessage(f"Reloaded {self.config_file.name}: it was changed outside the app", 6000)
 
@@ -523,6 +529,7 @@ class MainWindow(QMainWindow):
                 self.raw = dataclasses.replace(self.raw, characters_dir=str(self.config_file.parent / d))
             if characters.characters_dir(self.raw) != old_chars:
                 self.characters_page.set_folder(characters.characters_dir(self.raw))
+                self._output_dir_changed()
         if "workflow" in changes or "img2img_workflow" in changes:
             self.statusBar().showMessage("Workflow changed: new jobs use it", 5000)
 
@@ -570,6 +577,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_generate_page())
         self.characters_page = CharactersPage(self.history, lambda: self.current_path)
         self.characters_page.generate_with.connect(self._generate_with)
+        self.characters_page.open_gallery.connect(self.open_character_gallery)
         self.characters_page.open_image.connect(self._open_in_viewer)
         self.characters_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.characters_page.changed.connect(self._characters_changed)
@@ -591,6 +599,7 @@ class MainWindow(QMainWindow):
             w.setEnabled(False)
         self.cancel_btn.setEnabled(False)
         self._update_image_actions()
+        self._update_gallery_header()
 
     def _build_rail(self) -> QFrame:
         rail = QFrame()
@@ -638,10 +647,69 @@ class MainWindow(QMainWindow):
         return rail
 
     def _show_page(self, i: int) -> None:
+        if i == PAGE_GALLERY:
+            self._set_gallery_character(None)
         self.pages.setCurrentIndex(i)
         self.nav.button(i).setChecked(True)
         if i == PAGE_GALLERY and self.current_path:
             self._set_current(self.current_path)  # scroll the grid to it
+
+    def open_character_gallery(self, cid: str) -> None:
+        """The Gallery page with only ``cid``'s images, on the Refined tab."""
+        if self.characters_page.get(cid) is None:
+            return
+        self.char_filters.button(HistoryFilter.REFINED).setChecked(True)
+        self._set_gallery_character(cid)
+        self.pages.setCurrentIndex(PAGE_GALLERY)
+        self.nav.button(PAGE_CHARACTERS).setChecked(True)  # it belongs to the Characters page
+        cur = self.items.get(self.current_path) if self.current_path else None
+        if cur is not None and self.proxy.mapFromSource(cur.index()).isValid():
+            self._set_current(self.current_path)
+        elif self.proxy.rowCount():
+            self._set_current(self.proxy.index(0, 0).data(PathRole))
+
+    def _set_gallery_character(self, cid: Optional[str]) -> None:
+        """Scope the Gallery page to a character (None: every image)."""
+        if cid != self.gallery_char:
+            self.gallery_char = cid
+            self.search.clear()
+            self.proxy.set_character(cid)
+            self.proxy.set_mode((self.char_filters if cid else self.filters).checkedId())
+        self._update_gallery_header()
+
+    def _update_gallery_header(self) -> None:
+        c = self.characters_page.get(self.gallery_char)
+        for w in (self.g_back, self.g_avatar, self.g_gen_btn, self.g_edit_btn, *self.char_filters.buttons()):
+            w.setVisible(c is not None)
+        for w in (self.g_open_btn, *self.filters.buttons()):
+            w.setVisible(c is None)
+        self.gallery_title.setText(c.name if c else "Gallery")
+        if c is not None:
+            w, h = self.g_avatar.width(), self.g_avatar.height()
+            self.g_avatar.setPixmap(self._avatar(c, w, h, 8))
+            self.g_gen_btn.setText(f"Generate with {c.name}" if len(c.name) <= 14 else "Generate with")
+        self._update_counts()
+        self._update_gallery_empty()
+
+    def _update_gallery_empty(self) -> None:
+        empty = self.proxy.rowCount() == 0
+        self.gallery.setVisible(not empty)
+        self.gallery_empty.setVisible(empty)
+        if not empty:
+            return
+        c = self.characters_page.get(self.gallery_char)
+        mode = self.proxy.mode
+        if self.search.text().strip():
+            text = "No images match the search."
+        elif c is None:
+            text = "No images yet." if self.history.rowCount() == 0 else "No images match this filter."
+        elif mode == HistoryFilter.REFINED and any(
+                self.history.index(r, 0).data(CharacterRole) == c.id for r in range(self.history.rowCount())):
+            text = (f"No refined images of {c.name} yet.\n\nUpscale one from the txt2img tab, or turn on "
+                    "Upscale when generating.")
+        else:
+            text = f"No images of {c.name} yet.\n\nImages generated with {c.name} show up here."
+        self.gallery_empty.setText(text)
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
@@ -1097,9 +1165,18 @@ class MainWindow(QMainWindow):
         hv.setSpacing(16)
         top = QHBoxLayout()
         top.setSpacing(10)
+        # character gallery only: back to the roster and the character's cover
+        self.g_back = icon_button("back", "Back to Characters", outlined=True, size=40, icon_size=18)
+        self.g_back.clicked.connect(lambda: self._show_page(PAGE_CHARACTERS))
+        self.g_avatar = QLabel()
+        self.g_avatar.setFixedSize(48, 60)
+        top.addWidget(self.g_back, 0, Qt.AlignmentFlag.AlignVCenter)
+        top.addSpacing(4)
+        top.addWidget(self.g_avatar, 0, Qt.AlignmentFlag.AlignVCenter)
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        titles.addWidget(label("Gallery", 30, weight=QFont.Weight.DemiBold, heading=True))
+        self.gallery_title = label("Gallery", 30, weight=QFont.Weight.DemiBold, heading=True)
+        titles.addWidget(self.gallery_title)
         self.gallery_sub = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
         self.gallery_sub.setFont(theme.font(13))
         set_tone(self.gallery_sub, "label")
@@ -1112,21 +1189,35 @@ class MainWindow(QMainWindow):
         self.search.setFixedWidth(300)
         self.search.setAccessibleName("Search prompts")
         self.search.textChanged.connect(self.proxy.set_query)
-        open_btn = button("Open image…", "folder")
-        open_btn.clicked.connect(self.open_image)
+        self.g_open_btn = button("Open image…", "folder")
+        self.g_open_btn.clicked.connect(self.open_image)
+        self.g_gen_btn = button("Generate with", "sparkles", "primary", icon_color=theme.ON_ACCENT)
+        self.g_gen_btn.setToolTip("Make this the active character and go to Generate")
+        self.g_gen_btn.clicked.connect(lambda: self.gallery_char and self._generate_with(self.gallery_char))
+        self.g_edit_btn = icon_button("edit", "Edit character", outlined=True)
+        self.g_edit_btn.clicked.connect(lambda: self.characters_page.edit(self.gallery_char))
         top.addWidget(self.search, 0, Qt.AlignmentFlag.AlignBottom)
-        top.addWidget(open_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        top.addWidget(self.g_open_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        top.addWidget(self.g_edit_btn, 0, Qt.AlignmentFlag.AlignBottom)
+        top.addWidget(self.g_gen_btn, 0, Qt.AlignmentFlag.AlignBottom)
         hv.addLayout(top)
         chips = QHBoxLayout()
         chips.setSpacing(8)
+        # two sets of filter chips: the whole gallery's, and a character gallery's (Refined first)
+        F = HistoryFilter
         self.filters = QButtonGroup(self)
-        for i, text in enumerate(("All", "txt2img", "Refined", "With LoRAs")):
-            b = button(text, variant="chip")
-            b.setCheckable(True)
-            self.filters.addButton(b, i)
-            chips.addWidget(b)
-        self.filters.button(0).setChecked(True)
-        self.filters.idClicked.connect(self.proxy.set_mode)
+        self.char_filters = QButtonGroup(self)
+        for group, modes in ((self.filters, ((F.ALL, "All"), (F.TXT2IMG, "txt2img"), (F.REFINED, "Refined"),
+                                             (F.WITH_LORAS, "With LoRAs"))),
+                             (self.char_filters, ((F.REFINED, "Refined"), (F.TXT2IMG, "txt2img"), (F.ALL, "All")))):
+            for mode, text in modes:
+                b = button(text, variant="chip")
+                b.setCheckable(True)
+                group.addButton(b, mode)
+                chips.addWidget(b)
+            group.button(modes[0][0]).setChecked(True)
+            group.idClicked.connect(self.proxy.set_mode)
+            group.idClicked.connect(lambda _id: self._update_gallery_empty())
         chips.addStretch(1)
         hv.addLayout(chips)
         mv.addWidget(header)
@@ -1140,10 +1231,16 @@ class MainWindow(QMainWindow):
         self.gallery.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.gallery.selectionModel().currentChanged.connect(
             lambda cur, _prev: self._on_view_current(self.proxy.mapToSource(cur)))
+        self.gallery_empty = label("", 13, "muted", wrap=True)
+        self.gallery_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gallery_empty.hide()
+        for sig in (self.proxy.rowsInserted, self.proxy.rowsRemoved, self.proxy.modelReset, self.proxy.layoutChanged):
+            sig.connect(lambda *_: self._update_gallery_empty())
         grid_holder = QWidget()
         gh = QVBoxLayout(grid_holder)
         gh.setContentsMargins(20, 14, 12, 12)
         gh.addWidget(self.gallery)
+        gh.addWidget(self.gallery_empty, 1)
         mv.addWidget(grid_holder, 1)
         h.addWidget(main, 1)
 
@@ -1370,13 +1467,21 @@ class MainWindow(QMainWindow):
         loras = ", ".join(f"{display_name(Path(n).name)} {w:g}" for n, w in c.loras)
         self.char_sub.setText(c.prompt + (f" · {loras}" if loras else ""))
         self.char_sub.setToolTip(f"{c.prompt}\n\nLoRAs: {loras}" if loras else c.prompt)
-        item = self.characters_page.items.get(c.id)
-        pm = load_cover(c.cover_path(), 120) or (item.data(CoverRole) if item else None)
-        self.char_avatar.setPixmap(_rounded(pm or placeholder_cover(c.id, c.name, w, h), w, h, 7))
+        self.char_avatar.setPixmap(self._avatar(c, w, h, 7))
         self.prompt_title.setText("SCENE")
         self.prompt.setPlaceholderText(f"What {c.name} is doing: rooftop at dawn, wind, looking back")
         if not quiet:
             self.statusBar().showMessage(f"Generating with {c.name}", 4000)
+
+    def _avatar(self, c: Character, w: int, h: int, radius: float) -> QPixmap:
+        """The character's cover (else its newest image, else a placeholder), rounded."""
+        item = self.characters_page.items.get(c.id)
+        pm = load_cover(c.cover_path(), 120) or (item.data(CoverRole) if item else None)
+        return _rounded(pm or placeholder_cover(c.id, c.name, w, h), w, h, radius)
+
+    def _out_dir_for(self, cid: Optional[str]) -> Path:
+        """Where images made with character ``cid`` go: its output folder, else the output folder."""
+        return characters.output_dir(characters.characters_dir(self.raw), cid) or self.out_dir
 
     def _fill_character_menu(self) -> None:
         m = self.char_menu
@@ -1399,6 +1504,13 @@ class MainWindow(QMainWindow):
         HistoryFilter.character_names = {c.id: c.name for c in self.characters_page.chars.values()}
         cid = self.character.id if self.character else self.qs.value("character", "") or None
         self._set_character(cid if cid in self.characters_page.chars else None, quiet=True)
+        if self.gallery_char and self.gallery_char not in self.characters_page.chars:  # deleted
+            on_it = self.pages.currentIndex() == PAGE_GALLERY
+            self._set_gallery_character(None)
+            if on_it:
+                self._show_page(PAGE_CHARACTERS)
+        else:
+            self._update_gallery_header()  # renamed, new cover
 
     def _new_character_from_image(self) -> None:
         path = self.current_path
@@ -1428,8 +1540,8 @@ class MainWindow(QMainWindow):
             return
         seed, count = self._next_seed(), self.count.value()
         job = GenerateJob(self._settings(), self.prompt.toPlainText().strip(), self._negative(),
-                          seed, count, self.use_template.isChecked(), self.upscale.isChecked(), self.out_dir,
-                          self.character)
+                          seed, count, self.use_template.isChecked(), self.upscale.isChecked(),
+                          self._out_dir_for(self.character.id if self.character else None), self.character)
         self.worker.submit(job)
         seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
         title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
@@ -1441,9 +1553,12 @@ class MainWindow(QMainWindow):
         path = self.current_path
         if not self.ready or not path:
             return
+        item = self.items.get(path)
+        cid = item.data(CharacterRole) if item is not None and item.data(ParamsRole) is not None \
+            else read_params(Path(path))[1]
         job = RefineJob(Path(path), self._settings(), self.prompt.toPlainText().strip(), self._negative(),
                         self._next_seed(), self.use_template.isChecked(), self.use_image_models.isChecked(),
-                        self.out_dir)
+                        self._out_dir_for(cid or None))
         self.worker.submit(job)
         self._track(job.id, "Upscale / refine", Path(path).name)
 
@@ -1704,11 +1819,30 @@ class MainWindow(QMainWindow):
         box.exec()
 
     # ------------------------------------------------------------------ history
+    def _history_folders(self) -> List[Path]:
+        """The output folder and every character's output folder."""
+        folders, seen = [], set()
+        for d in [self.out_dir, *characters.output_dirs(characters.characters_dir(self.raw))]:
+            key = d.resolve()
+            if key not in seen and d.is_dir():
+                seen.add(key)
+                folders.append(d)
+        return folders
+
     def _scan_history(self) -> None:
-        if not self.out_dir.is_dir():
-            return
-        files = sorted((p for p in self.out_dir.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES),
-                       key=lambda p: p.stat().st_mtime, reverse=True)[:HISTORY_LIMIT]
+        def mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+        files: List[Path] = []
+        for d in self._history_folders():
+            try:
+                found = [p for p in d.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()]
+            except OSError:
+                continue
+            files += sorted(found, key=mtime, reverse=True)[:HISTORY_LIMIT]
+        files.sort(key=mtime, reverse=True)
         for p in files:
             self._add_item(p)
         self._load_thumbs(files)
@@ -1731,6 +1865,8 @@ class MainWindow(QMainWindow):
         self._set_params(item, (params, char))
         if not image.isNull():
             item.setData(QPixmap.fromImage(image), ThumbRole)
+        if self.gallery_char and char == self.gallery_char:
+            self._update_counts()
 
     def _set_params(self, item: QStandardItem, info: tuple) -> None:
         """``info``: (A1111 parameters text, character id), as ``read_params`` returns them."""
@@ -1760,9 +1896,6 @@ class MainWindow(QMainWindow):
             self.history.insertRow(0, item)
         else:
             self.history.appendRow(item)
-        while self.history.rowCount() > HISTORY_LIMIT:
-            old = self.history.takeRow(self.history.rowCount() - 1)[0]
-            self.items.pop(old.data(PathRole), None)
         self._update_counts()
         return item
 
@@ -1779,8 +1912,14 @@ class MainWindow(QMainWindow):
         text = f"{n} image{'s' if n != 1 else ''}"
         self.count_label.setText(text)
         self.dir_label.setText(str(self.out_dir))
-        if hasattr(self, "gallery_sub"):
+        if not hasattr(self, "gallery_sub"):
+            return
+        c = self.characters_page.get(self.gallery_char) if hasattr(self, "characters_page") else None
+        if c is None:
             self.gallery_sub.setText(f"{text} · {self.out_dir}")
+        else:
+            mine = sum(1 for row in range(n) if self.history.index(row, 0).data(CharacterRole) == c.id)
+            self.gallery_sub.setText(f"{mine} image{'s' if mine != 1 else ''} · {c.output_dir()}")
 
     # selection: one current image, mirrored in the filmstrip and the gallery grid
     def _on_view_current(self, src_index: QModelIndex) -> None:

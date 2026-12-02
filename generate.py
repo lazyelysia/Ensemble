@@ -54,7 +54,8 @@ def main() -> int:
                     help=f"txt2img API workflow JSON (default: config, else {DEFAULT_TXT2IMG_WORKFLOW})")
     ap.add_argument("-c", "--config", default=None,
                     help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
-    ap.add_argument("-o", "--out", default=None, help="output directory (default: the config's [OUTPUT] dir, "
+    ap.add_argument("-o", "--out", default=None, help="output directory (default: the character's output folder "
+                                                      "for images made with one, else the config's [OUTPUT] dir, "
                                                       "else ./output)")
     ap.add_argument("-C", "--character", metavar="NAME",
                     help="generate with a character (see --list characters): its base prompt goes before "
@@ -200,8 +201,13 @@ def main() -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    out_dir = Path(a.out or settings.output_dir or "output")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    default_out = Path(a.out or settings.output_dir or "output")
+    chars_dir = characters.characters_dir(settings)
+
+    def out_dir(cid: Optional[str]) -> Path:
+        """-o if given, else the character's output folder, else the default."""
+        return default_out if a.out else characters.output_dir(chars_dir, cid) or default_out
+
     i2i_base = load_workflow(i2i_wf) if sources or a.upscale else None
 
     def run(wf: dict, stem: str, images: Optional[dict] = None, source_size=None,
@@ -210,7 +216,7 @@ def main() -> int:
         result = engine.generate(wf, progress=_print_progress(wf), images=images)
         print(file=sys.stderr)
         logging.info("generated %d image(s) in %.1fs", len(result.images), time.perf_counter() - t1)
-        saved = save_images(result.images, result.workflow, out_dir, stem, source_size,
+        saved = save_images(result.images, result.workflow, out_dir(character), stem, source_size,
                             {characters.PNG_KEY: character} if character else None)
         for path in saved:
             print(path)
