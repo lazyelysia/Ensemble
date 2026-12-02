@@ -112,6 +112,24 @@ def _new_ids(workflow: Dict[str, Any]):
             yield str(n)
 
 
+def get_loras(workflow: Dict[str, Any]) -> List[Tuple[str, float]]:
+    """The workflow's own LoRA loaders as (name, model strength), upstream first."""
+    nodes = {k: n for k, n in workflow.items() if n.get("class_type") in LORA_LOADER_TYPES}
+
+    def depth(nid: str, seen: frozenset = frozenset()) -> int:
+        ref = nodes[nid].get("inputs", {}).get("model")
+        up = str(ref[0]) if _is_ref(ref) else None
+        return 1 + depth(up, seen | {nid}) if up in nodes and up not in seen else 0
+
+    out = []
+    for nid in sorted(nodes, key=depth):
+        inp = nodes[nid].get("inputs", {})
+        name, strength = inp.get("lora_name"), inp.get("strength_model", 1.0)
+        if isinstance(name, str) and not isinstance(strength, list):
+            out.append((name, float(strength)))
+    return out
+
+
 def set_loras(workflow: Dict[str, Any], loras: List[Tuple[str, float]]) -> List[str]:
     """Replace the workflow's LoRA loaders with a chain of ``loras`` (name, strength), in place.
 

@@ -90,6 +90,14 @@ ICONS = {
     "up": '<path d="M6 15l6-6 6 6"/>',
     "down": '<path d="M6 9l6 6 6-6"/>',
     "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
+    "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    "edit": '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+    "more": '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>'
+            '<circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
+    "menu": '<path d="M4 7h16M4 12h16M4 17h16"/>',
+    "check": '<path d="M5 12l5 5 9-10"/>',
+    "external": '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+    "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
 }
 
 
@@ -187,6 +195,14 @@ QFrame#tile { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 
 QFrame#loraRow { background: @PANEL; border: 1px solid #222a35; border-radius: 10px; }
 QFrame#queueRow { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 10px; }
 QFrame#kvRow { background: transparent; border: none; border-bottom: 1px solid @DIVIDER; }
+QFrame#charPicker { background: @PANEL; border: 1px solid @RAISED_BORDER; border-radius: 10px; }
+QFrame#charPicker:hover { border-color: #3a4656; }
+QFrame#settingsCard { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 14px; }
+QLabel#code { background: @INPUT; border: 1px solid #222a35; border-radius: 10px; padding: 10px 12px; color: @TEXT_BODY; }
+QLabel#tag { color: @TEXT2; background: @RAISED; border: 1px solid #262e39; border-radius: 6px; padding: 2px 8px; }
+QLabel#cover { background: @CARD; border: 1px solid @RAISED_BORDER; border-radius: 12px; }
+QLabel#saved { color: #6ee7b7; background: rgba(52, 211, 153, 26); border-radius: 13px; padding: 0 10px; }
+QLabel#saved[state="error"] { color: #fca5a5; background: rgba(248, 113, 113, 26); }
 QFrame#templateHint { background: rgba(45, 212, 191, 15); border: 1px dashed rgba(45, 212, 191, 71); border-radius: 8px; }
 QFrame#progressCard { background: rgba(20, 25, 32, 238); border: 1px solid @RAISED_BORDER; border-radius: 12px; }
 QFrame#stepper { background: @INPUT; border: 1px solid @INPUT_BORDER; border-radius: 10px; }
@@ -288,7 +304,8 @@ QTabBar::tab:selected { color: @TEXT; border-bottom-color: @ACCENT; }
 QProgressBar { background: #232b36; border: none; border-radius: 3px; min-height: 6px; max-height: 6px; }
 QProgressBar::chunk { background: @ACCENT; border-radius: 3px; }
 
-QListView#filmstrip, QListView#gallery { background: transparent; border: none; outline: none; }
+QListView#filmstrip, QListView#gallery, QListView#roster, QListView#charImages { background: transparent; border: none; outline: none; }
+QDialog { background: @PANEL; }
 
 QStatusBar { background: @RAIL; color: @TEXT3; border-top: 1px solid @LINE; min-height: 26px; }
 QStatusBar::item { border: none; }

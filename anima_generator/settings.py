@@ -17,9 +17,15 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [BASE_SAMPLER_CFG] steps, cfg, sampler, scheduler
     [REF_SAMPLER_CFG]  steps, cfg, sampler, scheduler, denoise (img2img / refine samplers)
     [UPSCALE]          workflow, scale, upscale_model (img2img / upscale)
+    [OUTPUT]           dir (where images are saved)
+    [CHARACTERS]       dir (character files, see ``characters``)
+    [ENGINE]           fast_disk
 
 The bot's ``[UPSCALE] config`` key is ignored: it points at a workflow that needs the
 impact-pack custom nodes. ``populate`` is the port of the bot's ``populate_nodes``.
+
+The GUI edits the same file in place (``update_config``), the way the bot's slash
+commands do, so the CLI, the bot and the GUI share one set of settings.
 """
 
 from __future__ import annotations
@@ -27,18 +33,23 @@ from __future__ import annotations
 import configparser
 import dataclasses
 import os
+import re
+import tempfile
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-from .workflow import (bypass_upscale_models, find_prompt_node_ids, is_sampler, sampler_role,
-                       set_input_image, set_loras, set_seed)
+from .workflow import (bypass_upscale_models, find_prompt_node_ids, get_loras, is_sampler, load_workflow,
+                       sampler_role, set_input_image, set_loras, set_seed)
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_SEARCH = (
     PROJECT_DIR / "config.ini",
     Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anima-generator" / "config.ini",
 )
+# Tracked defaults; config.ini itself is local (gitignored). Read when no config.ini exists,
+# and copied to config.ini the first time the GUI saves.
+EXAMPLE_CONFIG = PROJECT_DIR / "config.example.ini"
 
 MODEL_LOADERS = ("UNETLoader", "DiffusionModel")
 CHECKPOINT_LOADERS = ("CheckpointLoaderSimple", "CheckpointLoader")
@@ -75,6 +86,9 @@ class Settings:
     img2img_workflow: Optional[str] = None
     upscale_by: Optional[float] = None      # net scale; None -> DEFAULT_UPSCALE
     upscale_model: Optional[str] = None     # UpscaleModelLoader model_name
+    output_dir: Optional[str] = None
+    characters_dir: Optional[str] = None
+    fast_disk: Optional[bool] = None
     source: Optional[str] = None  # config file these came from, for messages
 
     def merged(self, **overrides: Any) -> "Settings":
@@ -86,7 +100,16 @@ class Settings:
                 if f.name != "source" and getattr(self, f.name) not in (None, "")}
 
 
-# (section, key(s), field, type). The first key present wins.
+def _bool(raw: str) -> bool:
+    low = raw.strip().lower()
+    if low in ("1", "true", "yes", "on"):
+        return True
+    if low in ("0", "false", "no", "off"):
+        return False
+    raise ValueError("expected true or false")
+
+
+# (section, key(s), field, type). The first key present wins; writes use the first key.
 _CONFIG_MAP = (
     ("PROMPT_TEMPLATE", ("pos",), "pos_template", str),
     ("PROMPT_TEMPLATE", ("neg",), "neg_template", str),
@@ -108,21 +131,29 @@ _CONFIG_MAP = (
     ("UPSCALE", ("workflow",), "img2img_workflow", str),
     ("UPSCALE", ("scale",), "upscale_by", float),
     ("UPSCALE", ("upscale_model",), "upscale_model", str),
+    ("OUTPUT", ("dir",), "output_dir", str),
+    ("CHARACTERS", ("dir",), "characters_dir", str),
+    ("ENGINE", ("fast_disk",), "fast_disk", _bool),
 )
+# Fields that hold a path, relative to the config file's folder.
+PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir")
+NO_LORAS = "none"  # [LORA] loras = none: remove every LoRA, the workflow's too
 
 # Placeholder values shipped in the bot's example config; treat as unset.
 _PLACEHOLDERS = ("YOUR_CHECKPOINT_NAME_HERE.safetensors",)
 
 
 def find_config(path: Optional[str] = None) -> Optional[Path]:
-    """Explicit path, else $ANIMA_CONFIG, else the first of CONFIG_SEARCH that exists."""
+    """Explicit path, else $ANIMA_CONFIG, else the first of CONFIG_SEARCH that exists, else
+    the shipped config.example.ini."""
     explicit = path or os.environ.get("ANIMA_CONFIG")
     if explicit:
         p = Path(explicit).expanduser()
         if not p.is_file():
             raise FileNotFoundError(f"config file not found: {p}")
         return p
-    return next((p for p in CONFIG_SEARCH if p.is_file()), None)
+    found = next((p for p in CONFIG_SEARCH if p.is_file()), None)
+    return found or (EXAMPLE_CONFIG if EXAMPLE_CONFIG.is_file() else None)
 
 
 def load_settings(path: Optional[str] = None) -> Settings:
@@ -152,8 +183,11 @@ def load_settings(path: Optional[str] = None) -> Settings:
     lora = sections.get("LORA")
     if lora is not None:
         try:
-            if cp.get(lora, "loras", fallback="").strip():
-                values["loras"] = parse_loras(cp.get(lora, "loras"))
+            raw = cp.get(lora, "loras", fallback="").strip()
+            if raw.lower() == NO_LORAS:
+                values["loras"] = []
+            elif raw:
+                values["loras"] = parse_loras(raw)
             elif cp.get(lora, "lora_name", fallback="").strip():
                 strength = cp.get(lora, "strength", fallback="").strip()
                 values["loras"] = [(cp.get(lora, "lora_name").strip(), float(strength) if strength else 1.0)]
@@ -167,8 +201,185 @@ def load_settings(path: Optional[str] = None) -> Settings:
         wf = values.get(key)
         if wf and not Path(wf).is_absolute() and (p.parent / wf).is_file():
             values[key] = str(p.parent / wf)
+    for key in ("output_dir", "characters_dir"):
+        d = values.get(key)
+        if d:
+            d = Path(d).expanduser()
+            values[key] = str(d if d.is_absolute() else p.resolve().parent / d)
 
     return Settings(source=str(p), **values)
+
+
+# ------------------------------------------------------------------ writing
+def config_path(path: Optional[str] = None) -> Path:
+    """The file the GUI saves to: the config in use. When that would be the example (no
+    config.ini yet), config.ini is created from it, so the example is never edited."""
+    found = find_config(path)
+    if found is not None and found != EXAMPLE_CONFIG:
+        return found
+    target = CONFIG_SEARCH[0]
+    if found == EXAMPLE_CONFIG and not target.exists():
+        target.write_text(EXAMPLE_CONFIG.read_text())
+    return target
+
+
+def format_loras(loras: Optional[List[Lora]]) -> str:
+    if loras is None:
+        return ""
+    if not loras:
+        return NO_LORAS
+    return ", ".join(f"{n}:{w:g}" for n, w in loras)
+
+
+def _format(field: str, value: Any, base: Path) -> str:
+    if value is None:
+        return ""
+    if field == "loras":
+        return format_loras(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return f"{value:g}"
+    if field in PATH_FIELDS:
+        p = Path(str(value)).expanduser()
+        try:
+            return str(p.resolve().relative_to(base.resolve())) if p.is_absolute() else str(p)
+        except ValueError:
+            return str(p)
+    return str(value)
+
+
+_KEY_LINE = re.compile(r"([^\s=:#;\[][^=:]*?)\s*[=:]")
+_SECTION_LINE = re.compile(r"\[([^\]]+)\]")
+
+
+def update_config(path: Path, values: Dict[str, Any]) -> str:
+    """Write Settings fields into an INI config in place, keeping comments, other keys
+    and their order. A key that exists is rewritten where it is; a missing one is added
+    to the end of its section (the section is added if needed). ``None`` writes an empty
+    value, which means "not set". Returns the new file text.
+    """
+    sections = {f: (sec, keys[0]) for sec, keys, f, _ in _CONFIG_MAP}
+    sections["loras"] = ("LORA", "loras")
+    path = Path(path)
+    base = path.parent
+    pending: Dict[Tuple[str, str], str] = {}
+    for field, value in values.items():
+        sec, key = sections[field]
+        pending[(sec, key)] = _format(field, value, base)
+
+    def entry(key: str, value: str) -> List[str]:
+        first, *rest = value.split("\n") if value else [""]
+        return [f"{key} = {first}".rstrip()] + [f"    {line.strip()}" for line in rest if line.strip()]
+
+    lines = path.read_text().splitlines() if path.is_file() else []
+    out: List[str] = []
+    section: Optional[str] = None
+    last_kv = -1  # index in out after the last key of the current section
+
+    def flush() -> None:
+        nonlocal last_kv
+        add = [k for k in list(pending) if k[0] == section]
+        if not add:
+            return
+        new = [l for k in add for l in entry(k[1], pending.pop(k))]
+        at = last_kv if last_kv >= 0 else len(out)
+        out[at:at] = new
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _SECTION_LINE.match(line)
+        if m:
+            flush()
+            section, last_kv = m.group(1).strip().upper(), len(out) + 1
+            out.append(line)
+            i += 1
+            continue
+        k = _KEY_LINE.match(line) if section else None
+        j = i + 1
+        while j < len(lines) and lines[j][:1].isspace() and lines[j].strip():
+            j += 1  # continuation lines of a multi-line value
+        if k and (section, k.group(1).strip().lower()) in pending:
+            out.extend(entry(k.group(1).strip(), pending.pop((section, k.group(1).strip().lower()))))
+        else:
+            out.extend(lines[i:j])
+        if k:
+            last_kv = len(out)
+        i = j
+    flush()
+    for sec in dict.fromkeys(s for s, _ in pending):
+        if out and out[-1].strip():
+            out.append("")
+        section, last_kv = sec, -1
+        out.append(f"[{sec}]")
+        flush()
+
+    text = "\n".join(out) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        if path.exists():
+            os.chmod(tmp, path.stat().st_mode & 0o777)
+        os.replace(tmp, path)
+    except BaseException:
+        os.unlink(tmp)
+        raise
+    return text
+
+
+def workflow_defaults(txt2img: str, img2img: str) -> Settings:
+    """The values the workflows themselves carry, for the fields a form shows: loader
+    names, size, base and refine sampler settings, the upscale model and the LoRA chain
+    (strength-0 LoRAs left out, since they do nothing)."""
+    out: Dict[str, Any] = {}
+    for path, role in ((txt2img, "base"), (img2img, "refine")):
+        try:
+            wf = load_workflow(path)
+        except (OSError, ValueError):
+            continue
+        for nid, node in wf.items():
+            ct, inp = node.get("class_type", ""), node.get("inputs", {})
+            lit = lambda k: inp.get(k) if not isinstance(inp.get(k), list) else None  # noqa: E731
+            if ct in MODEL_LOADERS:
+                out.setdefault("diffusion_model", lit("unet_name"))
+            elif ct in CHECKPOINT_LOADERS:
+                out.setdefault("checkpoint", lit("ckpt_name"))
+            elif ct == "VAELoader":
+                out.setdefault("vae", lit("vae_name"))
+            elif ct == "UpscaleModelLoader":
+                out.setdefault("upscale_model", lit("model_name"))
+            elif ct.startswith("Empty") and "Latent" in ct and role == "base":
+                out.setdefault("width", lit("width"))
+                out.setdefault("height", lit("height"))
+            elif is_sampler(ct) and sampler_role(wf, nid) == role:
+                if role == "base":
+                    out.setdefault("steps", lit("steps"))
+                    out.setdefault("cfg", lit("cfg"))
+                    out.setdefault("sampler", lit("sampler_name"))
+                    out.setdefault("scheduler", lit("scheduler"))
+                else:
+                    out.setdefault("ref_steps", lit("steps"))
+                    out.setdefault("denoise", lit("denoise"))
+        if role == "base":
+            out["loras"] = [(n, w) for n, w in get_loras(wf) if w]
+    out = {k: v for k, v in out.items() if v is not None}
+    for k in ("cfg", "denoise"):
+        if k in out:
+            out[k] = float(out[k])
+    return Settings(**out)
+
+
+def effective_settings(s: Settings) -> Settings:
+    """``s`` with every field a form shows filled in: the config's value, else the
+    workflow's, else a fixed default. Nothing is left as "the workflow's"."""
+    d = workflow_defaults(s.workflow or DEFAULT_TXT2IMG_WORKFLOW, s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW)
+    d = d.merged(**{f.name: getattr(s, f.name) for f in fields(s)})
+    fixed = dict(width=1024, height=1024, steps=20, cfg=1.0, upscale_by=DEFAULT_UPSCALE, denoise=0.4,
+                 ref_steps=12, loras=[])
+    return d.merged(**{k: v for k, v in fixed.items() if getattr(d, k) is None})
 
 
 def parse_loras(text: str, default_strength: float = 1.0) -> List[Lora]:

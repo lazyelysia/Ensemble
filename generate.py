@@ -5,6 +5,7 @@
     ./generate.py "..." --model my-model --lora my-lora:0.6 --lora other-lora:0.3
     ./generate.py "..." --upscale                 # generate, then upscale + refine the result
     ./generate.py -i output/picture.png           # upscale + refine an existing image
+    ./generate.py "rooftop at dawn" -C nyx        # with a character's base prompt and LoRAs
 
 Settings come from the workflow JSON, then the config file (config.ini, see
 anima_generator/settings.py), then these flags. Model, LoRA and VAE names may be
@@ -22,15 +23,17 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from anima_generator import characters
 from anima_generator.engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
 from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
 from anima_generator.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
                                       load_settings, parse_loras, populate, resolve_names)
-from anima_generator.workflow import load_workflow
+from anima_generator.workflow import get_loras, load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
-            "vaes": "vae", "upscalers": "upscale_models", "samplers": None, "schedulers": None}
+            "vaes": "vae", "upscalers": "upscale_models", "samplers": None, "schedulers": None,
+            "characters": None}
 
 # Flag name -> Settings field, for flags that override a setting directly.
 SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "width", "height", "steps", "cfg",
@@ -51,7 +54,11 @@ def main() -> int:
                     help=f"txt2img API workflow JSON (default: config, else {DEFAULT_TXT2IMG_WORKFLOW})")
     ap.add_argument("-c", "--config", default=None,
                     help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
-    ap.add_argument("-o", "--out", default="output", help="output directory")
+    ap.add_argument("-o", "--out", default=None, help="output directory (default: the config's [OUTPUT] dir, "
+                                                      "else ./output)")
+    ap.add_argument("-C", "--character", metavar="NAME",
+                    help="generate with a character (see --list characters): its base prompt goes before "
+                         "the prompt, its negative is added and its LoRAs go first in the chain")
     ap.add_argument("--count", type=int, default=1, help="generate N images with consecutive seeds")
 
     g = ap.add_argument_group("generation settings (override the config file)")
@@ -102,8 +109,10 @@ def main() -> int:
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
-    if a.prompt is None and not a.list and not a.img2img:
-        ap.error("a prompt is required (or an input image with -i)")
+    if a.prompt is None and not a.list and not a.img2img and not a.character:
+        ap.error("a prompt is required (or an input image with -i, or a character with -C)")
+    if a.character and a.img2img and a.prompt is None:
+        ap.error("-C with -i needs a prompt (the scene); without one the image's own prompt is used")
     if a.img2img and a.upscale:
         ap.error("--upscale is for txt2img runs; -i already upscales")
 
@@ -125,6 +134,22 @@ def main() -> int:
     if settings.source:
         logging.info("config: %s", settings.source)
 
+    if a.list == "characters":
+        chars, errors = characters.load_all(characters.characters_dir(settings))
+        print("\n".join(characters.describe(c) for c in chars))
+        for e in errors:
+            print(f"warning: {e}", file=sys.stderr)
+        return 0
+    char = None
+    if a.character:
+        try:
+            char = characters.find(a.character, characters.characters_dir(settings))
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        logging.info("character: %s (%s)", char.name, char.id)
+    prompt = a.prompt or ""
+
     try:
         sources = [load_source(p) for p in a.img2img or []]
     except OSError as e:
@@ -141,21 +166,25 @@ def main() -> int:
             prompt, negative, seed, use_template = _source_prompt(a, src, random_seed)
             if prompt is None:
                 ap.error(f"{src.path}: no prompt given and none stored in the image")
-            out = populate(load_workflow(i2i_wf), _inherit(settings, src, a), prompt, negative, seed,
+            wf = load_workflow(i2i_wf)
+            s, prompt, negative = characters.compose(_inherit(settings, src, a), char, prompt, negative,
+                                                     get_loras(wf))
+            out = populate(wf, s, prompt, negative, seed,
                            image_name=src.path.name, image_size=src.image.size, use_template=use_template)
         else:
             seed = a.seed if a.seed is not None else random_seed
-            out = populate(load_workflow(txt_wf), settings, a.prompt, a.negative, seed)
+            base = load_workflow(txt_wf)
+            s, p, n = characters.compose(settings, char, prompt, a.negative, get_loras(base))
+            out = populate(base, s, p, n, seed)
             if a.upscale:
                 size = latent_size(out)
                 out = {"txt2img": out, "img2img": populate(
-                    load_workflow(i2i_wf), settings, a.prompt, a.negative, seed,
-                    image_name="base.png", image_size=size)}
+                    load_workflow(i2i_wf), s, p, n, seed, image_name="base.png", image_size=size)}
         print(json.dumps(out, indent=2))
         return 0
 
     t0 = time.perf_counter()
-    engine = Engine(a.comfy_dir, verbose=a.verbose, fast_disk=a.fast_disk)
+    engine = Engine(a.comfy_dir, verbose=a.verbose, fast_disk=a.fast_disk or bool(settings.fast_disk))
     engine.start()
     logging.info("ComfyUI initialised in %.1fs", time.perf_counter() - t0)
 
@@ -171,25 +200,27 @@ def main() -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    out_dir = Path(a.out)
+    out_dir = Path(a.out or settings.output_dir or "output")
     out_dir.mkdir(parents=True, exist_ok=True)
     i2i_base = load_workflow(i2i_wf) if sources or a.upscale else None
 
-    def run(wf: dict, stem: str, images: Optional[dict] = None, source_size=None) -> list:
+    def run(wf: dict, stem: str, images: Optional[dict] = None, source_size=None,
+            character: Optional[str] = None) -> list:
         t1 = time.perf_counter()
         result = engine.generate(wf, progress=_print_progress(wf), images=images)
         print(file=sys.stderr)
         logging.info("generated %d image(s) in %.1fs", len(result.images), time.perf_counter() - t1)
-        saved = save_images(result.images, result.workflow, out_dir, stem, source_size)
+        saved = save_images(result.images, result.workflow, out_dir, stem, source_size,
+                            {characters.PNG_KEY: character} if character else None)
         for path in saved:
             print(path)
         return list(zip(saved, result.images))
 
     def img2img(img, name: str, prompt: str, negative: Optional[str], seed: int, stem: str,
-                use_template: bool = True, s: Settings = settings) -> list:
+                use_template: bool = True, s: Settings = settings, character: Optional[str] = None) -> list:
         wf = populate(copy_workflow(i2i_base), s, prompt, negative, seed,
                       image_name=name, image_size=img.size, use_template=use_template)
-        return run(wf, stem, images={name: img}, source_size=img.size)
+        return run(wf, stem, images={name: img}, source_size=img.size, character=character)
 
     try:
         if sources:
@@ -200,20 +231,26 @@ def main() -> int:
                           file=sys.stderr)
                     return 1
                 s = _inherit(settings, src, a, engine.list_models)
+                s, prompt, negative = characters.compose(s, char, prompt, negative, get_loras(i2i_base))
+                s = resolve_names(s, engine.list_models)
+                cid = char.id if char else src.character
                 logging.info("img2img %s (%dx%d), seed %d, model %s, LoRAs %s", src.path, *src.image.size,
                              seed, s.diffusion_model or s.checkpoint or "(workflow's)",
                              ", ".join(f"{n}:{w:g}" for n, w in s.loras) if s.loras is not None else "(workflow's)")
                 for i in range(a.count):
                     img2img(src.image, src.path.name, prompt, negative, seed + i,
-                            f"{stamp()}_{seed + i}_{src.path.stem}_up", use_template, s)
+                            f"{stamp()}_{seed + i}_{src.path.stem}_up", use_template, s, cid)
         else:
             seed = a.seed if a.seed is not None else random_seed
             base = load_workflow(txt_wf)
+            s, p, n = characters.compose(settings, char, prompt, a.negative, get_loras(base))
+            s = resolve_names(s, engine.list_models)
+            cid = char.id if char else None
             for i in range(a.count):
-                wf = populate(copy_workflow(base), settings, a.prompt, a.negative, seed + i)
-                for path, img in run(wf, f"{stamp()}_{seed + i}"):
+                wf = populate(copy_workflow(base), s, p, n, seed + i)
+                for path, img in run(wf, f"{stamp()}_{seed + i}", character=cid):
                     if a.upscale:
-                        img2img(img, path.name, a.prompt, a.negative, seed + i, f"{path.stem}_up")
+                        img2img(img, path.name, p, n, seed + i, f"{path.stem}_up", s=s, character=cid)
     except (WorkflowError, ValueError) as e:
         print(f"\nerror: {e}", file=sys.stderr)
         return 1

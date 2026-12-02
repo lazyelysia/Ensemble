@@ -14,7 +14,7 @@ import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from .settings import Settings, resolve_name
 
@@ -31,6 +31,7 @@ class Source:
     seed: Optional[int]
     model: Optional[tuple]   # (folder or None, name)
     loras: Optional[list]    # [(name, strength)]; None if the image says nothing
+    character: Optional[str] = None  # character id stored in the image (``characters.PNG_KEY``)
 
 
 def load_source(path: Path) -> Source:
@@ -41,7 +42,9 @@ def load_source(path: Path) -> Source:
     img = Image.open(path)
     img.load()
     p = params_from_image(img)
-    return Source(path, img, p["positive"], p["negative"], p["seed"], p["model"], p["loras"])
+    char = img.info.get("character")
+    return Source(path, img, p["positive"], p["negative"], p["seed"], p["model"], p["loras"],
+                  char if isinstance(char, str) and char else None)
 
 
 def inherit(settings: Settings, src: Source, keep_model: bool = False, keep_loras: bool = False,
@@ -109,9 +112,11 @@ def stamp() -> str:
     return time.strftime("%Y%m%d-%H%M%S")
 
 
-def png_metadata(workflow: dict, size: tuple, source_size: Optional[tuple] = None):
+def png_metadata(workflow: dict, size: tuple, source_size: Optional[tuple] = None,
+                 text: Optional[Dict[str, str]] = None):
     """A1111 "parameters" (read by Civitai and most image browsers) plus the ComfyUI
-    "prompt" chunk, so the PNG can still be dragged back into ComfyUI."""
+    "prompt" chunk, so the PNG can still be dragged back into ComfyUI. ``text`` adds
+    more chunks, e.g. ``{"character": id}``."""
     from PIL.PngImagePlugin import PngInfo
     from .metadata import build_parameters
     try:
@@ -124,11 +129,14 @@ def png_metadata(workflow: dict, size: tuple, source_size: Optional[tuple] = Non
     if params:
         info.add_text("parameters", params)
     info.add_text("prompt", json.dumps(workflow))
+    for key, value in (text or {}).items():
+        if value:
+            info.add_text(key, value)
     return info
 
 
 def save_images(images: list, workflow: dict, out_dir: Path, stem: str,
-                source_size: Optional[tuple] = None) -> List[Path]:
+                source_size: Optional[tuple] = None, text: Optional[Dict[str, str]] = None) -> List[Path]:
     """Save a generation's images as ``<stem>.png`` (``<stem>_<j>.png`` for several), adding
     ``-1``, ``-2``, ... instead of overwriting. Returns the paths, in order."""
     out_dir = Path(out_dir)
@@ -139,6 +147,6 @@ def save_images(images: list, workflow: dict, out_dir: Path, stem: str,
         path, n = out_dir / f"{name}.png", 1
         while path.exists():  # same second and seed, e.g. a repeated refine
             path, n = out_dir / f"{name}-{n}.png", n + 1
-        img.save(path, pnginfo=png_metadata(workflow, img.size, source_size))
+        img.save(path, pnginfo=png_metadata(workflow, img.size, source_size, text))
         saved.append(path)
     return saved

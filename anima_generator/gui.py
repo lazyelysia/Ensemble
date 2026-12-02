@@ -1,18 +1,21 @@
-"""PySide6 GUI: the CLI's generation pipeline behind a form, with preview and history.
+"""PySide6 GUI: a character studio around the CLI's generation pipeline.
 
 The ``Engine`` lives on a worker thread for the life of the window, so models stay
 loaded between generations. Jobs are queued; Cancel interrupts the running one
 through ``Engine.interrupt()`` and drops the queue. Each job is built the same way
-as in generate.py: ``load_settings`` -> form overrides -> ``resolve_names`` ->
+as in generate.py: settings -> ``characters.compose`` -> ``resolve_names`` ->
 ``populate`` -> ``Engine.generate`` -> ``pipeline.save_images``.
 
-Form values start from the config file (else the workflow JSON). A combo set to
-"(workflow's)" leaves that setting to the workflow; a LoRA chain with Override off
-keeps the workflow's own LoRA nodes (``Settings.loras = None``).
+The config file is the form's storage: the form shows its values (a value it leaves
+unset shows the workflow's), and every change is written back into it in place
+(``settings.update_config``), like the Discord bot's slash commands do. So the CLI
+and the bot use what the GUI shows, and edits made elsewhere show up here (the file
+is watched). The prompt, negative, seed mode and active character are the window's
+own (QSettings).
 
-Layout: an icon rail switches between the Generate page (settings | viewer with a
-filmstrip | details and queue) and the Gallery page (searchable grid | details).
-Both history views share one model; the look lives in ``theme`` and ``widgets``.
+Layout: an icon rail switches between Generate (settings | viewer with a filmstrip |
+details and queue), Characters (``gui_characters``), Gallery (searchable grid |
+details) and Settings (``gui_settings``). The look lives in ``theme`` and ``widgets``.
 """
 
 from __future__ import annotations
@@ -30,29 +33,36 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import (QItemSelectionModel, QModelIndex, QRegularExpression, QSettings, QSize, Qt, QThread,
-                            QTimer, QUrl, Signal)
+from PySide6.QtCore import (QFileSystemWatcher, QItemSelectionModel, QModelIndex, QRectF, QRegularExpression,
+                            QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QDesktopServices, QFont, QGuiApplication, QImage, QImageReader, QKeySequence,
-                           QPixmap, QRegularExpressionValidator, QStandardItem, QStandardItemModel)
+                           QPainter, QPainterPath, QPixmap, QRegularExpressionValidator, QStandardItem,
+                           QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox,
                                QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListView,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox,
                                QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from . import theme
+from . import characters, theme
+from .characters import Character
 from .engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
+from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
+from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
-from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, DEFAULT_UPSCALE,
-                       PROJECT_DIR, Settings, load_settings, populate, resolve_names)
-from .widgets import (ZOOM_PRESETS, BadgeRole, Card, DetailsPanel, ElidedLabel, HistoryFilter, ImageCanvas,
-                      LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch, ThumbDelegate, ThumbRole, button,
-                      display_name, field, icon_button, is_refined, item_badges, label, no_buttons, parse_parameters, section_label,
-                      set_tone, synced_slider, vline, zoom_text)
-
-from .workflow import is_sampler, load_workflow, sampler_role
+from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
+                       effective_settings, load_settings, populate, resolve_names, update_config)
+from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
+                      ImageCanvas, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
+                      ThumbDelegate, ThumbRole, button, display_name, field, icon_button, is_refined, item_badges,
+                      label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
+from .workflow import get_loras, load_workflow
 
 APP_NAME = "anima-generator"
-WORKFLOW_DEFAULT = "(workflow's)"
+PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS = range(4)
+# Settings fields the Generate form edits (and saves to the config file).
+FORM_FIELDS = ("diffusion_model", "vae", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
+               "upscale_by", "upscale_model", "denoise", "ref_steps")
+NEEDS_LISTS = ("diffusion_model", "vae", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
 THUMB = 192          # size thumbnails are loaded at
 HISTORY_LIMIT = 300
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -72,6 +82,7 @@ class GenerateJob:
     use_template: bool
     upscale: bool
     out_dir: Path
+    character: Optional[Character] = None
     id: int = 0
 
 
@@ -226,23 +237,26 @@ class Worker(QThread):
             self.image_ready.emit(str(path), pil_to_qimage(img))
 
     def _run_generate(self, job: GenerateJob) -> int:
-        s = resolve_names(job.settings, self.engine.list_models)
-        base = load_workflow(s.workflow or DEFAULT_TXT2IMG_WORKFLOW)
+        base = load_workflow(job.settings.workflow or DEFAULT_TXT2IMG_WORKFLOW)
+        s, prompt, negative = characters.compose(job.settings, job.character, job.prompt, job.negative,
+                                                 get_loras(base))
+        s = resolve_names(s, self.engine.list_models)
         i2i = load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW) if job.upscale else None
+        text = {characters.PNG_KEY: job.character.id} if job.character else None
         n = 0
         for i in range(job.count):
             seed = (job.seed + i) % (MAX_SEED + 1)
             label = f"Image {i + 1}/{job.count}" if job.count > 1 else "Generating"
-            wf = populate(copy_workflow(base), s, job.prompt, job.negative, seed, use_template=job.use_template)
+            wf = populate(copy_workflow(base), s, prompt, negative, seed, use_template=job.use_template)
             result = self._generate(job, wf, f"{label} (seed {seed})")
-            paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}")
+            paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}", text=text)
             self._emit_saved(paths, result.images)
             n += len(paths)
             for path, img in zip(paths, result.images) if i2i else ():
-                wf2 = populate(copy_workflow(i2i), s, job.prompt, job.negative, seed, image_name=path.name,
+                wf2 = populate(copy_workflow(i2i), s, prompt, negative, seed, image_name=path.name,
                                image_size=img.size, use_template=job.use_template)
                 up = self._generate(job, wf2, f"{label} · upscale", images={path.name: img})
-                saved = save_images(up.images, up.workflow, job.out_dir, f"{path.stem}_up", img.size)
+                saved = save_images(up.images, up.workflow, job.out_dir, f"{path.stem}_up", img.size, text)
                 self._emit_saved(saved, up.images)
                 n += len(saved)
         return n
@@ -261,8 +275,8 @@ class Worker(QThread):
         wf = populate(load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW), s, prompt, negative, seed,
                       image_name=job.path.name, image_size=src.image.size, use_template=use_template)
         result = self._generate(job, wf, f"Refining {job.path.name}", images={job.path.name: src.image})
-        paths = save_images(result.images, result.workflow, job.out_dir,
-                            f"{stamp()}_{seed}_{job.path.stem}_up", src.image.size)
+        paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}_{job.path.stem}_up",
+                            src.image.size, {characters.PNG_KEY: src.character} if src.character else None)
         self._emit_saved(paths, result.images)
         return len(paths)
 
@@ -274,9 +288,9 @@ def pil_to_qimage(img) -> QImage:
 
 
 class ThumbLoader(QThread):
-    """Loads history thumbnails (and their stored parameters) off the GUI thread."""
+    """Loads history thumbnails (and their stored parameters and character) off the GUI thread."""
 
-    loaded = Signal(str, QImage, str)
+    loaded = Signal(str, QImage, str, str)
 
     def __init__(self, paths: List[Path]) -> None:
         super().__init__()
@@ -286,30 +300,30 @@ class ThumbLoader(QThread):
         for p in self.paths:
             if self.isInterruptionRequested():
                 return
-            image, params = load_thumbnail(p)
-            self.loaded.emit(str(p), image, params)
+            image, params, char = load_thumbnail(p)
+            self.loaded.emit(str(p), image, params, char)
 
 
-def read_params(path: Path) -> str:
-    """The image's A1111 ``parameters`` text ("" if none). PIL reads only the header here;
-    ``QImageReader.text`` would turn the newlines into spaces."""
+def read_params(path: Path) -> tuple:
+    """The image's A1111 ``parameters`` text and character id ("" if none). PIL reads only
+    the header here; ``QImageReader.text`` would turn the newlines into spaces."""
     from PIL import Image
     try:
         with Image.open(path) as im:
-            text = im.info.get("parameters")
+            text, char = im.info.get("parameters"), im.info.get(characters.PNG_KEY)
     except OSError:
-        return ""
-    return text if isinstance(text, str) else ""
+        return "", ""
+    return (text if isinstance(text, str) else ""), (char if isinstance(char, str) else "")
 
 
 def load_thumbnail(path: Path):
-    params = read_params(path)
+    params, char = read_params(path)
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     size = reader.size()
     if size.isValid():
         reader.setScaledSize(size.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
-    return reader.read(), params
+    return reader.read(), params, char
 
 
 # ====================================================================== window
@@ -332,12 +346,20 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Anima Generator")
         self.setAcceptDrops(True)
         self.qs = QSettings(APP_NAME, APP_NAME)
+        self.config_arg = config
         self.config_error: Optional[str] = None
         try:
-            self.base = load_settings(config)
-        except (FileNotFoundError, ValueError) as e:
-            self.base, self.config_error = Settings(), str(e)
-        self.out_dir = Path(self.qs.value("out_dir", str(PROJECT_DIR / "output")))
+            self.config_file = config_path(config)
+        except FileNotFoundError as e:
+            self.config_file, self.config_error = Path(config).expanduser(), str(e)
+        self.raw = Settings()          # the config file's values
+        self.cfg = Settings()          # the same, with every form field filled in (see effective_settings)
+        self.snapshot: Dict[str, object] = {}  # form field -> value as last read or written
+        self.pending: Dict[str, object] = {}   # changes waiting to be written
+        self._last_text: Optional[str] = None  # the file as we last read or wrote it
+        self._loading = False
+        self._read_config(report=False)
+        self.character: Optional[Character] = None
         self.ready = False
         self.busy = False
         self.queued = 0
@@ -353,13 +375,23 @@ class MainWindow(QMainWindow):
         self.proxy = HistoryFilter(self)
         self.proxy.setSourceModel(self.history)
 
+        self._save_timer = QTimer(self, singleShot=True, interval=400)
+        self._save_timer.timeout.connect(self._write_config)
+        self.watcher = QFileSystemWatcher(self)
+        self.watcher.fileChanged.connect(lambda _p: QTimer.singleShot(150, self._config_changed_on_disk))
+        self.watcher.directoryChanged.connect(lambda _p: QTimer.singleShot(150, self._config_changed_on_disk))
+        self._watch()
+
         self._build_actions()
         self._build_ui()
-        self._load_form_defaults()
+        self._apply_to_form()
+        self._connect_autosave()
         self._restore()
         self._scan_history()
+        self.characters_page.set_folder(characters.characters_dir(self.raw))
+        self._set_character(self.qs.value("character", "") or None, quiet=True)
 
-        self.worker = Worker(comfy_dir, verbose, fast_disk)
+        self.worker = Worker(comfy_dir, verbose, fast_disk or bool(self.raw.fast_disk))
         w = self.worker
         w.ready.connect(self._on_ready)
         w.start_failed.connect(self._on_start_failed)
@@ -374,7 +406,133 @@ class MainWindow(QMainWindow):
         w.start()
         if self.config_error:
             QTimer.singleShot(0, lambda: QMessageBox.warning(
-                self, "Config file", f"{self.config_error}\n\nUsing the workflow's settings."))
+                self, "Config file", f"{self.config_error}\n\nUsing the workflow's settings. Changes won't be "
+                                     "saved until the file is fixed."))
+
+    # ------------------------------------------------------------------ config file
+    def _read_config(self, report: bool = True) -> bool:
+        """(Re)load the config file into raw / cfg. False (and the old values kept) if it can't be read."""
+        try:
+            raw = load_settings(str(self.config_file)) if self.config_file.is_file() else Settings()
+        except (FileNotFoundError, ValueError) as e:
+            self.config_error = str(e)
+            if report:
+                self.statusBar().showMessage(f"Config not reloaded: {e}", 10000)
+            return False
+        if self.config_file.is_file() or not self.config_arg:
+            self.config_error = None
+        try:
+            self._last_text = self.config_file.read_text()
+        except OSError:
+            self._last_text = None
+        self.raw = raw
+        self.cfg = effective_settings(raw)
+        self.snapshot = {f: getattr(self.cfg, f) for f in FORM_FIELDS}
+        legacy = self.qs.value("out_dir", "")  # the output folder used to be a window setting
+        self.out_dir = Path(raw.output_dir or legacy or PROJECT_DIR / "output")
+        return True
+
+    def _watch(self) -> None:
+        """Watch the config file (and its folder, since writes replace the file)."""
+        for p in self.watcher.files() + self.watcher.directories():
+            self.watcher.removePath(p)
+        if self.config_file.is_file():
+            self.watcher.addPath(str(self.config_file))
+        if self.config_file.parent.is_dir():
+            self.watcher.addPath(str(self.config_file.parent))
+
+    def _config_changed_on_disk(self) -> None:
+        try:
+            text = self.config_file.read_text() if self.config_file.is_file() else None
+        except OSError:
+            return
+        self._watch()
+        if text == self._last_text:
+            return  # our own write, or a folder change that didn't touch the file
+        old_chars, old_out = characters.characters_dir(self.raw), self.out_dir
+        if not self._read_config():
+            self.settings_page.set_saved("error", self.config_error or "")
+            return
+        self._apply_to_form()
+        if characters.characters_dir(self.raw) != old_chars:
+            self.characters_page.set_folder(characters.characters_dir(self.raw))
+        if self.out_dir != old_out:
+            self._output_dir_changed()
+        self.statusBar().showMessage(f"Reloaded {self.config_file.name}: it was changed outside the app", 6000)
+
+    def _form_values(self) -> Dict[str, object]:
+        v = {"diffusion_model": self.model.currentData(), "vae": self.vae.currentData(),
+             "loras": self.loras.chain(), "width": self.width_.value(), "height": self.height_.value(),
+             "steps": self.steps.value(), "cfg": self.cfg_spin.value(), "sampler": self.sampler.currentData(),
+             "scheduler": self.scheduler.currentData(), "upscale_by": self.upscale_by.value(),
+             "upscale_model": self.upscale_model.currentData(), "denoise": self.denoise.value(),
+             "ref_steps": self.ref_steps.value()}
+        if not self.ready:  # the combos are empty until ComfyUI has listed the files
+            for k in NEEDS_LISTS:
+                v.pop(k)
+        return v
+
+    def _form_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        changes = {k: v for k, v in self._form_values().items() if v != self.snapshot.get(k)}
+        if changes:
+            self.snapshot.update(changes)
+            self._queue_write(changes)
+
+    def _queue_write(self, changes: Dict[str, object]) -> None:
+        """Apply ``changes`` (Settings fields) now and write them to the config file shortly."""
+        self.raw = dataclasses.replace(self.raw, **changes)
+        self.cfg = dataclasses.replace(self.cfg, **changes)
+        self.pending.update(changes)
+        self.settings_page.set_saved("saving")
+        self._save_timer.start()
+
+    def _write_config(self) -> None:
+        if not self.pending:
+            return
+        if self.config_error:
+            self.settings_page.set_saved("error", self.config_error)
+            self.config_label.setText(f"Not saved: {self.config_file.name} has errors")
+            return
+        changes, self.pending = self.pending, {}
+        try:
+            self._last_text = update_config(self.config_file, changes)
+        except OSError as e:
+            self.pending = {**changes, **self.pending}
+            self.settings_page.set_saved("error", str(e))
+            self.statusBar().showMessage(f"Couldn't save {self.config_file}: {e}", 10000)
+            return
+        self._watch()
+        self.settings_page.set_saved("saved", f"Saved to {self.config_file}")
+        self.config_label.setText(f"Saved to {self.config_file.name}")
+
+    def _settings_page_changed(self, changes: Dict[str, object]) -> None:
+        old_chars = characters.characters_dir(self.raw)
+        self._queue_write(changes)
+        if "pos_template" in changes or "neg_template" in changes:
+            self._update_template_hint()
+        if "output_dir" in changes:
+            self.out_dir = Path(changes["output_dir"] or PROJECT_DIR / "output")
+            if not Path(self.out_dir).is_absolute():
+                self.out_dir = self.config_file.parent / self.out_dir
+            self._output_dir_changed()
+        if "characters_dir" in changes:
+            d = changes["characters_dir"]
+            if d and not Path(d).is_absolute():
+                self.raw = dataclasses.replace(self.raw, characters_dir=str(self.config_file.parent / d))
+            if characters.characters_dir(self.raw) != old_chars:
+                self.characters_page.set_folder(characters.characters_dir(self.raw))
+        if "workflow" in changes or "img2img_workflow" in changes:
+            self.statusBar().showMessage("Workflow changed: new jobs use it", 5000)
+
+    def _connect_autosave(self) -> None:
+        for w in (self.model, self.vae, self.sampler, self.scheduler, self.upscale_model):
+            w.currentIndexChanged.connect(self._form_changed)
+        for w in (self.width_, self.height_, self.steps, self.cfg_spin, self.upscale_by, self.denoise,
+                  self.ref_steps):
+            w.valueChanged.connect(self._form_changed)
+        self.loras.changed.connect(self._form_changed)
 
     # ------------------------------------------------------------------ actions & menu
     def _build_actions(self) -> None:
@@ -394,8 +552,10 @@ class MainWindow(QMainWindow):
         self.app_menu.addAction(act("Quit", self.close, [QKeySequence.StandardKey.Quit]))
         act("Generate", self.generate, ["Ctrl+Return", "Ctrl+Enter"])
         act("Cancel", self.cancel, ["Escape"])
-        act("Show Generate", lambda: self._show_page(0), ["Ctrl+1"])
-        act("Show Gallery", lambda: self._show_page(1), ["Ctrl+2"])
+        act("Show Generate", lambda: self._show_page(PAGE_GENERATE), ["Ctrl+1"])
+        act("Show Characters", lambda: self._show_page(PAGE_CHARACTERS), ["Ctrl+2"])
+        act("Show Gallery", lambda: self._show_page(PAGE_GALLERY), ["Ctrl+3"])
+        act("Show Settings", lambda: self._show_page(PAGE_SETTINGS), ["Ctrl+,"])
         act("Fullscreen", self._toggle_fullscreen, ["F11"])
         act("Save image as…", self._save_as, [QKeySequence.StandardKey.SaveAs])
 
@@ -408,7 +568,18 @@ class MainWindow(QMainWindow):
         h.setSpacing(0)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_generate_page())
+        self.characters_page = CharactersPage(self.history, lambda: self.current_path)
+        self.characters_page.generate_with.connect(self._generate_with)
+        self.characters_page.open_image.connect(self._open_in_viewer)
+        self.characters_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        self.characters_page.changed.connect(self._characters_changed)
+        self.pages.addWidget(self.characters_page)
         self.pages.addWidget(self._build_gallery_page())
+        self.settings_page = SettingsPage()
+        self.settings_page.changed.connect(self._settings_page_changed)
+        self.settings_page.open_config.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_file))))
+        self.pages.addWidget(self.settings_page)
         h.addWidget(self._build_rail())
         h.addWidget(self.pages, 1)
         self.setCentralWidget(root)
@@ -449,16 +620,19 @@ class MainWindow(QMainWindow):
             return b
 
         self.nav = QButtonGroup(self)
-        for i, (name, tip) in enumerate((("sparkles", "Generate (Ctrl+1)"), ("grid", "Gallery (Ctrl+2)"))):
+        for i, name, tip in ((PAGE_GENERATE, "sparkles", "Generate (Ctrl+1)"),
+                             (PAGE_CHARACTERS, "user", "Characters (Ctrl+2)"),
+                             (PAGE_GALLERY, "grid", "Gallery (Ctrl+3)")):
             b = rail_button(name, tip)
             b.setCheckable(True)
             self.nav.addButton(b, i)
-        self.nav.button(0).setChecked(True)
-        self.nav.idClicked.connect(self._show_page)
-        rail_button("folder", "Open output folder").clicked.connect(
-            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.out_dir))))
         v.addStretch(1)
-        menu_btn = rail_button("sliders", "Menu")
+        b = rail_button("sliders", "Settings (Ctrl+,)")
+        b.setCheckable(True)
+        self.nav.addButton(b, PAGE_SETTINGS)
+        self.nav.button(PAGE_GENERATE).setChecked(True)
+        self.nav.idClicked.connect(self._show_page)
+        menu_btn = rail_button("menu", "Menu")
         menu_btn.setMenu(self.app_menu)
         menu_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         return rail
@@ -466,7 +640,7 @@ class MainWindow(QMainWindow):
     def _show_page(self, i: int) -> None:
         self.pages.setCurrentIndex(i)
         self.nav.button(i).setChecked(True)
-        if i == 1 and self.current_path:
+        if i == PAGE_GALLERY and self.current_path:
             self._set_current(self.current_path)  # scroll the grid to it
 
     def _build_status_bar(self) -> None:
@@ -513,13 +687,11 @@ class MainWindow(QMainWindow):
         titles = QVBoxLayout()
         titles.setSpacing(2)
         titles.addWidget(label("Generate", 20, weight=QFont.Weight.DemiBold, heading=True))
-        wf_name = Path(self.base.workflow or DEFAULT_TXT2IMG_WORKFLOW).name
-        cfg_name = Path(self.base.source).name if self.base.source else "no config file"
-        titles.addWidget(label(f"{wf_name} · {cfg_name}", 11, "muted", mono=True))
+        self.config_label = label(f"Saved to {self.config_file.name}", 11, "muted")
+        self.config_label.setToolTip(f"Settings below are saved to {self.config_file} as you change them. "
+                                     "The CLI and the Discord bot read the same file.")
+        titles.addWidget(self.config_label)
         header.addLayout(titles, 1)
-        reset = icon_button("reset", "Reset the settings to the config's values (keeps the prompt)")
-        reset.clicked.connect(self.reset_form)
-        header.addWidget(reset, 0, Qt.AlignmentFlag.AlignTop)
         v.addLayout(header)
 
         form = QWidget()
@@ -562,17 +734,49 @@ class MainWindow(QMainWindow):
         return panel
 
     def _prompt_card(self) -> Card:
+        card = Card("Character")
+        picker = QFrame()
+        picker.setObjectName("charPicker")
+        picker.setCursor(Qt.CursorShape.PointingHandCursor)
+        ph = QHBoxLayout(picker)
+        ph.setContentsMargins(8, 8, 6, 8)
+        ph.setSpacing(10)
+        self.char_avatar = QLabel()
+        self.char_avatar.setFixedSize(36, 44)
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        self.char_name = label("No character", 13, "strong", QFont.Weight.DemiBold)
+        self.char_sub = ElidedLabel("")
+        self.char_sub.setFont(theme.font(11))
+        set_tone(self.char_sub, "muted")
+        names.addWidget(self.char_name)
+        names.addWidget(self.char_sub)
+        self.char_btn = icon_button("down", "Choose a character", size=30, icon_size=16)
+        self.char_menu = QMenu(self.char_btn)
+        self.char_menu.aboutToShow.connect(self._fill_character_menu)
+        self.char_btn.setMenu(self.char_menu)
+        self.char_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.char_btn.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
+        self.char_clear = icon_button("x", "No character", size=30, icon_size=14)
+        self.char_clear.clicked.connect(lambda: self._set_character(None))
+        ph.addWidget(self.char_avatar)
+        ph.addLayout(names, 1)
+        ph.addWidget(self.char_btn)
+        ph.addWidget(self.char_clear)
+        picker.mousePressEvent = lambda _e: self.char_btn.showMenu()
+        card.lay.addWidget(picker)
+
         self.use_template = Switch("Templates")
-        tips = []
-        if self.base.pos_template:
-            tips.append(f"Appended to the prompt:\n{self.base.pos_template}")
-        if self.base.neg_template:
-            tips.append(f"Negative when the box is empty:\n{self.base.neg_template}")
-        self.use_template.setToolTip("\n\n".join(tips) or "The config file has no templates.")
-        card = Card("Prompt", self.use_template)
+        head = QHBoxLayout()
+        self.prompt_title = section_label("Prompt")
+        head.addWidget(self.prompt_title)
+        head.addStretch(1)
+        head.addWidget(self.use_template)
+        card.lay.addSpacing(4)
+        card.lay.addLayout(head)
         self.prompt = QPlainTextEdit()
         self.prompt.setPlaceholderText("1girl, silver hair, night city, rain")
-        self.prompt.setFixedHeight(118)
+        self.prompt.setFixedHeight(108)
         self.prompt.setAccessibleName("Prompt")
         card.lay.addWidget(self.prompt)
 
@@ -584,14 +788,11 @@ class MainWindow(QMainWindow):
         plus = QLabel()
         plus.setPixmap(theme.pixmap("plus", theme.ACCENT_TEXT, 14, 2))
         plus.setAlignment(Qt.AlignmentFlag.AlignTop)
-        t = (self.base.pos_template or "").strip()
-        hint = label(t if len(t) <= 110 else t[:110].rstrip() + "…", 12, "secondary", wrap=True)
-        hint.setToolTip(t)
+        self.template_text = label("", 12, "secondary", wrap=True)
         th.addWidget(plus)
-        th.addWidget(hint, 1)
+        th.addWidget(self.template_text, 1)
         card.lay.addWidget(self.template_hint)
-        self.use_template.toggled.connect(
-            lambda on: self.template_hint.setVisible(on and bool(self.base.pos_template)))
+        self.use_template.toggled.connect(lambda _on: self._update_template_hint())
 
         neg_label = section_label("Negative prompt")
         card.lay.addSpacing(2)
@@ -655,11 +856,11 @@ class MainWindow(QMainWindow):
         grid.setHorizontalSpacing(10)
         grid.setVerticalSpacing(10)
         self.steps = self._spin(1, 200, 1)
-        self.cfg = self._dspin(0.0, 30.0, 0.5, 1)
+        self.cfg_spin = self._dspin(0.0, 30.0, 0.5, 1)
         self.sampler = self._combo(mono=True)
         self.scheduler = self._combo(mono=True)
         grid.addWidget(field("Steps", self.steps), 0, 0)
-        grid.addWidget(field("CFG", self.cfg), 0, 1)
+        grid.addWidget(field("CFG", self.cfg_spin), 0, 1)
         grid.addWidget(field("Sampler", self.sampler), 1, 0)
         grid.addWidget(field("Scheduler", self.scheduler), 1, 1)
         grid.setColumnStretch(0, 1)
@@ -1053,49 +1254,58 @@ class MainWindow(QMainWindow):
         self.seed.setText(str(random.randint(0, MAX_SEED)))
 
     # ------------------------------------------------------------------ form <-> settings
-    def _load_form_defaults(self) -> None:
-        """Numbers from the config, else the workflows' own values. Combos are filled in
-        ``_on_ready``, once ComfyUI has listed the installed files."""
-        b = self.base
-        wf_vals = _workflow_values(b.workflow or DEFAULT_TXT2IMG_WORKFLOW, b.img2img_workflow
-                                   or DEFAULT_IMG2IMG_WORKFLOW)
-        pick = lambda v, k, d: v if v is not None else wf_vals.get(k, d)  # noqa: E731
-        self.width_.setValue(pick(b.width, "width", 1024))
-        self.height_.setValue(pick(b.height, "height", 1024))
-        self._size_changed()
-        self.steps.setValue(pick(b.steps, "steps", 20))
-        self.cfg.setValue(pick(b.cfg, "cfg", 1.0))
-        self.upscale_by.setValue(b.upscale_by if b.upscale_by is not None else DEFAULT_UPSCALE)
-        self.denoise.setValue(pick(b.denoise, "denoise", 0.4))
-        self.ref_steps.setValue(pick(b.ref_steps, "ref_steps", 12))
-        self.use_template.setChecked(True)
-        self.template_hint.setVisible(bool(b.pos_template))
-        self.random_seed.setChecked(True)
-        self._seed_mode(True)
-        self.use_image_models.setChecked(True)
-        self.loras.set_chain(b.loras)
+    def _apply_to_form(self) -> None:
+        """Show ``self.cfg`` in the form and on the Settings page, without saving anything.
+        Combos are filled once ComfyUI has listed the installed files (``_on_ready``)."""
+        c = self._loading
+        self._loading = True
+        try:
+            s = self.cfg
+            self._set_size(s.width, s.height)
+            self.steps.setValue(s.steps)
+            self.cfg_spin.setValue(s.cfg)
+            self.upscale_by.setValue(s.upscale_by)
+            self.denoise.setValue(s.denoise)
+            self.ref_steps.setValue(s.ref_steps)
+            self.loras.set_chain(s.loras)
+            if self.ready:
+                self._fill_combos()
+            self.settings_page.set_values(self.raw, self.config_file, self._path_defaults())
+            if self.ready:
+                self.settings_page.set_lists(self.lists["samplers"], self.lists["schedulers"], self.raw)
+            self._update_template_hint()
+        finally:
+            self._loading = c
+        self.snapshot.update({k: v for k, v in self._form_values().items()})
+        self.config_label.setText(f"Not saved: {self.config_file.name} has errors" if self.config_error
+                                  else f"Saved to {self.config_file.name}")
+        self.settings_page.set_saved("error" if self.config_error else "saved", self.config_error or "")
 
-    def reset_form(self) -> None:
-        """Back to the config's values; the prompt, negative and seed are kept."""
-        self._load_form_defaults()
-        if self.ready:
-            self._fill_combos()
-            self.loras.set_names(self.lists["loras"])
-        self.statusBar().showMessage("Settings reset to the config's values", 4000)
+    def _path_defaults(self) -> dict:
+        return {"output_dir": str(PROJECT_DIR / "output") if not self.raw.output_dir else "",
+                "characters_dir": str(characters.characters_dir(self.raw)), **DEFAULT_PATHS}
+
+    def _update_template_hint(self) -> None:
+        pos, neg = (self.raw.pos_template or "").strip(), (self.raw.neg_template or "").strip()
+        tips = []
+        if pos:
+            tips.append(f"Appended to the prompt:\n{pos}")
+        if neg:
+            tips.append(f"Negative when the box is empty:\n{neg}")
+        self.use_template.setToolTip("\n\n".join(tips) + "\n\nEdit them on the Settings page." if tips
+                                     else "No templates set. Add them on the Settings page.")
+        self.template_text.setText(pos if len(pos) <= 110 else pos[:110].rstrip() + "…")
+        self.template_text.setToolTip(pos)
+        self.template_hint.setVisible(self.use_template.isChecked() and bool(pos))
+        self.characters_page.set_template(pos or None)
 
     def _settings(self) -> Settings:
-        """The form as Settings. Every field the form shows is set explicitly, so a combo on
-        "(workflow's)" really leaves it to the workflow, even if the config sets it."""
-        s = self.base
+        """The form as Settings, every field explicit (the form shows the workflow's value
+        where the config sets none, so this is exactly what you see)."""
+        s = self.cfg
         if not self.use_template.isChecked():
             s = dataclasses.replace(s, pos_template=None, neg_template=None)
-        return dataclasses.replace(
-            s, diffusion_model=self.model.currentData(), vae=self.vae.currentData(),
-            loras=self.loras.chain(), width=self.width_.value(), height=self.height_.value(),
-            steps=self.steps.value(), cfg=self.cfg.value(), sampler=self.sampler.currentData(),
-            scheduler=self.scheduler.currentData(), upscale_by=self.upscale_by.value(),
-            upscale_model=self.upscale_model.currentData(), denoise=self.denoise.value(),
-            ref_steps=self.ref_steps.value())
+        return dataclasses.replace(s, **self._form_values())
 
     def _negative(self) -> Optional[str]:
         return self.negative.toPlainText().strip() or None
@@ -1109,9 +1319,11 @@ class MainWindow(QMainWindow):
         return seed
 
     @staticmethod
-    def _fill_combo(combo: QComboBox, names: List[str], current: Optional[str]) -> None:
+    def _fill_combo(combo: QComboBox, names: List[str], current: Optional[str], none_text: str = "") -> None:
+        combo.blockSignals(True)
         combo.clear()
-        combo.addItem(WORKFLOW_DEFAULT, None)
+        if none_text:
+            combo.addItem(none_text, None)
         for n in names:
             combo.addItem(display_name(n), n)
             combo.setItemData(combo.count() - 1, n, Qt.ItemDataRole.ToolTipRole)
@@ -1122,14 +1334,93 @@ class MainWindow(QMainWindow):
                 combo.addItem(f"{current} (not found)", current)
                 idx = combo.count() - 1
             combo.setCurrentIndex(idx)
+        elif not none_text and names:
+            combo.setCurrentIndex(0)
+        combo.blockSignals(False)
 
     def _fill_combos(self) -> None:
-        b, lists = self.base, self.lists
-        self._fill_combo(self.model, lists["models"], b.diffusion_model)
-        self._fill_combo(self.vae, lists["vaes"], b.vae)
-        self._fill_combo(self.sampler, lists["samplers"], b.sampler)
-        self._fill_combo(self.scheduler, lists["schedulers"], b.scheduler)
-        self._fill_combo(self.upscale_model, lists["upscalers"], b.upscale_model)
+        s, lists = self.cfg, self.lists
+        self._fill_combo(self.model, lists["models"], s.diffusion_model)
+        self._fill_combo(self.vae, lists["vaes"], s.vae)
+        self._fill_combo(self.sampler, lists["samplers"], s.sampler)
+        self._fill_combo(self.scheduler, lists["schedulers"], s.scheduler)
+        self._fill_combo(self.upscale_model, lists["upscalers"], s.upscale_model)
+        self.loras.set_names(lists["loras"])
+
+    # ------------------------------------------------------------------ characters
+    def _set_character(self, cid: Optional[str], quiet: bool = False) -> None:
+        c = self.characters_page.get(cid)
+        if cid and c is None and not quiet:
+            self.statusBar().showMessage(f"No character {cid!r}", 5000)
+        self.character = c
+        self.qs.setValue("character", c.id if c else "")
+        self.char_clear.setVisible(c is not None)
+        w, h = self.char_avatar.width(), self.char_avatar.height()
+        if c is None:
+            self.char_name.setText("No character")
+            n = len(self.characters_page.chars)
+            self.char_sub.setText(f"Choose one of {n} to add its prompt and LoRAs" if n
+                                  else "Create characters on the Characters page")
+            self.char_avatar.setPixmap(theme.pixmap("user", theme.TEXT3, 22))
+            self.char_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.prompt_title.setText("PROMPT")
+            self.prompt.setPlaceholderText("1girl, silver hair, night city, rain")
+            return
+        self.char_name.setText(c.name)
+        loras = ", ".join(f"{display_name(Path(n).name)} {w:g}" for n, w in c.loras)
+        self.char_sub.setText(c.prompt + (f" · {loras}" if loras else ""))
+        self.char_sub.setToolTip(f"{c.prompt}\n\nLoRAs: {loras}" if loras else c.prompt)
+        item = self.characters_page.items.get(c.id)
+        pm = load_cover(c.cover_path(), 120) or (item.data(CoverRole) if item else None)
+        self.char_avatar.setPixmap(_rounded(pm or placeholder_cover(c.id, c.name, w, h), w, h, 7))
+        self.prompt_title.setText("SCENE")
+        self.prompt.setPlaceholderText(f"What {c.name} is doing: rooftop at dawn, wind, looking back")
+        if not quiet:
+            self.statusBar().showMessage(f"Generating with {c.name}", 4000)
+
+    def _fill_character_menu(self) -> None:
+        m = self.char_menu
+        m.clear()
+        for c in self.characters_page.all():
+            a = m.addAction(c.name, lambda cid=c.id: self._set_character(cid))
+            a.setCheckable(True)
+            a.setChecked(self.character is not None and c.id == self.character.id)
+        if self.characters_page.chars:
+            m.addSeparator()
+        m.addAction("No character", lambda: self._set_character(None)).setEnabled(self.character is not None)
+        m.addAction("Manage characters…", lambda: self._show_page(PAGE_CHARACTERS))
+
+    def _generate_with(self, cid: str) -> None:
+        self._set_character(cid)
+        self._show_page(PAGE_GENERATE)
+        self.prompt.setFocus()
+
+    def _characters_changed(self) -> None:
+        HistoryFilter.character_names = {c.id: c.name for c in self.characters_page.chars.values()}
+        cid = self.character.id if self.character else self.qs.value("character", "") or None
+        self._set_character(cid if cid in self.characters_page.chars else None, quiet=True)
+
+    def _new_character_from_image(self) -> None:
+        path = self.current_path
+        if not path:
+            return
+        try:
+            src = load_source(Path(path))
+        except OSError as e:
+            QMessageBox.warning(self, "New character", str(e))
+            return
+        prompt, _ = _strip_template(src.positive or "", self.raw.pos_template)
+        neg = src.negative or ""
+        if neg.strip() == (self.raw.neg_template or "").strip():
+            neg = ""
+        prefill = Character(id="", name="", prompt=prompt, negative=neg if neg != "" else "",
+                            loras=[(n, w) for n, w in (src.loras or []) if w])
+        self._show_page(PAGE_CHARACTERS)
+        self.characters_page.new_character(prefill, cover_from=path)
+
+    def _open_in_viewer(self, path: str) -> None:
+        self._set_current(path)
+        self._show_page(PAGE_GENERATE)
 
     # ------------------------------------------------------------------ actions
     def generate(self) -> None:
@@ -1137,10 +1428,13 @@ class MainWindow(QMainWindow):
             return
         seed, count = self._next_seed(), self.count.value()
         job = GenerateJob(self._settings(), self.prompt.toPlainText().strip(), self._negative(),
-                          seed, count, self.use_template.isChecked(), self.upscale.isChecked(), self.out_dir)
+                          seed, count, self.use_template.isChecked(), self.upscale.isChecked(), self.out_dir,
+                          self.character)
         self.worker.submit(job)
         seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
         title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
+        if self.character:
+            title += f" · {self.character.name}"
         self._track(job.id, title, f"{seeds} · {self.width_.value()}×{self.height_.value()}")
 
     def refine_selected(self) -> None:
@@ -1159,6 +1453,8 @@ class MainWindow(QMainWindow):
             self.progress_card.set_status("Cancelling…")
 
     def load_selected_settings(self) -> None:
+        """Copy the image's prompt, character, seed, model, LoRAs and (txt2img) size, steps and
+        CFG into the form. The form fields are saved to the config file as usual."""
         path = self.current_path
         if not path:
             return
@@ -1170,31 +1466,44 @@ class MainWindow(QMainWindow):
         if src.positive is None:
             self.statusBar().showMessage(f"{Path(path).name} has no generation info", 5000)
             return
-        b = self.base
-        prompt, templated = _strip_template(src.positive, b.pos_template)
+        tmpl = self.raw.pos_template
+        prompt, templated = _strip_template(src.positive, tmpl)
+        loras = src.loras
+        char = self.characters_page.get(src.character)
+        if char is not None:
+            prompt, loras = characters.strip_character(prompt, loras, char)
+        self._set_character(char.id if char else None, quiet=True)
         self.prompt.setPlainText(prompt)
         neg = src.negative or ""
-        self.negative.setPlainText("" if templated and neg == (b.neg_template or "").strip() else neg)
-        self.use_template.setChecked(templated or not b.pos_template)
+        if char is not None and char.negative and neg.endswith(char.negative):
+            neg = neg[:-len(char.negative)].rstrip().rstrip(",").rstrip()
+        self.negative.setPlainText("" if templated and neg == (self.raw.neg_template or "").strip() else neg)
+        self.use_template.setChecked(templated or not tmpl)
         if src.seed is not None:
             self.random_seed.setChecked(False)
             self.seed.setText(str(src.seed))
-        if src.model:
-            found = find_installed(src.model[1], [self.model.itemData(i) for i in range(1, self.model.count())])
-            if found:
-                self.model.setCurrentIndex(self.model.findData(found))
-            else:
-                self.statusBar().showMessage(f"Model {src.model[1]!r} is not installed", 8000)
-        if src.loras is not None:
-            self.loras.set_chain(src.loras)
-        extra = _base_pass_values(src.image)
-        if extra.get("size"):
-            self._set_size(*extra["size"])
-        if extra.get("steps"):
-            self.steps.setValue(extra["steps"])
-        if extra.get("cfg") is not None:
-            self.cfg.setValue(extra["cfg"])
-        self.statusBar().showMessage(f"Loaded settings from {Path(path).name}", 5000)
+        self._loading = True  # one config write for all of it
+        try:
+            if src.model:
+                found = find_installed(src.model[1], [self.model.itemData(i) for i in range(self.model.count())])
+                if found:
+                    self.model.setCurrentIndex(self.model.findData(found))
+                else:
+                    self.statusBar().showMessage(f"Model {src.model[1]!r} is not installed", 8000)
+            if loras is not None:
+                self.loras.set_chain(loras)
+            extra = _base_pass_values(src.image)
+            if extra.get("size"):
+                self._set_size(*extra["size"])
+            if extra.get("steps"):
+                self.steps.setValue(extra["steps"])
+            if extra.get("cfg") is not None:
+                self.cfg_spin.setValue(extra["cfg"])
+        finally:
+            self._loading = False
+        self._form_changed()
+        who = f" ({char.name})" if char else ""
+        self.statusBar().showMessage(f"Loaded settings from {Path(path).name}{who}", 5000)
 
     def open_image(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Open image", str(self.out_dir),
@@ -1204,10 +1513,21 @@ class MainWindow(QMainWindow):
     def choose_out_dir(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Output folder", str(self.out_dir))
         if d:
+            self._queue_write({"output_dir": d})
             self.out_dir = Path(d)
-            self.qs.setValue("out_dir", d)
-            self._update_counts()
-            self.statusBar().showMessage(f"Saving to {d}", 5000)
+            self.settings_page.set_values(self.raw, self.config_file, self._path_defaults())
+            self._output_dir_changed()
+
+    def _output_dir_changed(self) -> None:
+        """Show the new output folder's images."""
+        self.history.clear()
+        self.items.clear()
+        self.current_path = None
+        self._scan_history()
+        self._update_counts()
+        if self.current_path is None:
+            self._show_current()
+        self.statusBar().showMessage(f"Saving to {self.out_dir}", 5000)
 
     def _open_current(self) -> None:
         if self.current_path:
@@ -1279,7 +1599,7 @@ class MainWindow(QMainWindow):
         item = self.items.get(self.current_path) if self.current_path else None
         if item is None:
             return
-        gallery = self.pages.currentIndex() == 1
+        gallery = self.pages.currentIndex() == PAGE_GALLERY
         model = self.proxy if gallery else self.history
         idx = self.proxy.mapFromSource(item.index()) if gallery else item.index()
         if idx.isValid() and 0 <= idx.row() + delta < model.rowCount():
@@ -1294,9 +1614,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ worker signals
     def _on_ready(self, lists: dict) -> None:
         self.lists = lists
-        self._fill_combos()
-        self.loras.set_names(lists["loras"])
         self.ready = True
+        self._apply_to_form()  # fills the combos and records what they show, so nothing is written yet
+        self.characters_page.set_lora_names(lists["loras"])
         for w in (self.model, self.vae, self.sampler, self.scheduler, self.upscale_model, self.loras):
             w.setEnabled(True)
         self._on_state(False, 0)
@@ -1373,6 +1693,7 @@ class MainWindow(QMainWindow):
         thumb = image.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                              Qt.TransformationMode.SmoothTransformation)
         item = self._add_item(Path(path), front=True, params=read_params(Path(path)))
+        self.characters_page.history_changed()
         item.setData(QPixmap.fromImage(thumb), ThumbRole)
         self._set_current(path)
 
@@ -1403,24 +1724,27 @@ class MainWindow(QMainWindow):
         self.loaders.append(loader)
         loader.start()
 
-    def _on_thumb(self, path: str, image: QImage, params: str) -> None:
+    def _on_thumb(self, path: str, image: QImage, params: str, char: str) -> None:
         item = self.items.get(path)
         if item is None:
             return
-        self._set_params(item, params)
+        self._set_params(item, (params, char))
         if not image.isNull():
             item.setData(QPixmap.fromImage(image), ThumbRole)
 
-    def _set_params(self, item: QStandardItem, params: str) -> None:
+    def _set_params(self, item: QStandardItem, info: tuple) -> None:
+        """``info``: (A1111 parameters text, character id), as ``read_params`` returns them."""
+        params, char = info
         path = item.data(PathRole)
         seed, badge = item_badges(path, params)
         item.setData(params, ParamsRole)
+        item.setData(char or None, CharacterRole)
         item.setData(seed, SeedRole)
         item.setData(badge, BadgeRole)
         first = params.strip().split("\n", 1)[0][:200] if params else ""
         item.setToolTip(f"{Path(path).name}\n{first}".rstrip())
 
-    def _add_item(self, path: Path, front: bool = False, params: Optional[str] = None) -> QStandardItem:
+    def _add_item(self, path: Path, front: bool = False, params: Optional[tuple] = None) -> QStandardItem:
         key = str(path)
         if key in self.items:
             item = self.history.takeRow(self.items[key].row())[0]
@@ -1512,7 +1836,7 @@ class MainWindow(QMainWindow):
         params = image.text("parameters")
         item = self.items.get(path)
         if item is not None and item.data(ParamsRole) is None:
-            self._set_params(item, params)
+            self._set_params(item, (params, image.text(characters.PNG_KEY)))
         pm = QPixmap.fromImage(image)
         for c in canvases:
             c.set_pixmap(pm, path)
@@ -1560,6 +1884,10 @@ class MainWindow(QMainWindow):
             m.addSeparator()
             m.addAction("Upscale / refine", self.refine_selected).setEnabled(self.ready)
             m.addAction("Load settings", self.load_selected_settings)
+            m.addAction("New character from image…", self._new_character_from_image)
+            if self.character:
+                c = self.character
+                m.addAction(f"Use as {c.name}'s cover", lambda: self.characters_page.set_cover_from(c.id, path))
             m.addSeparator()
             m.addAction("Copy prompt", lambda: self._copy_info("positive"))
             m.addAction("Copy seed", lambda: self._copy_info("seed"))
@@ -1628,7 +1956,11 @@ class MainWindow(QMainWindow):
         self.negative.setPlainText(q.value("negative", "") or "")
         self.use_template.setChecked(q.value("use_template", True, type=bool))
         self.random_seed.setChecked(q.value("random_seed", True, type=bool))
+        self._seed_mode(self.random_seed.isChecked())
         self.seed.setText(q.value("seed", "") or "")
+        self.upscale.setChecked(q.value("upscale", False, type=bool))
+        self.use_image_models.setChecked(q.value("use_image_models", True, type=bool))
+        self._update_template_hint()
 
     def closeEvent(self, event) -> None:
         q = self.qs
@@ -1639,6 +1971,9 @@ class MainWindow(QMainWindow):
         q.setValue("use_template", self.use_template.isChecked())
         q.setValue("random_seed", self.random_seed.isChecked())
         q.setValue("seed", self.seed.text())
+        q.setValue("upscale", self.upscale.isChecked())
+        q.setValue("use_image_models", self.use_image_models.isChecked())
+        self._write_config()
         q.sync()
         if self.fs_view is not None:
             self.fs_view.close()
@@ -1655,28 +1990,20 @@ class MainWindow(QMainWindow):
 
 
 # ====================================================================== helpers
-def _workflow_values(txt2img: str, img2img: str) -> dict:
-    """Defaults for the number fields from the workflows themselves."""
-    out: dict = {}
-    for path, role in ((txt2img, "base"), (img2img, "refine")):
-        try:
-            wf = load_workflow(path)
-        except (OSError, ValueError):
-            continue
-        for nid, node in wf.items():
-            ct, inp = node.get("class_type", ""), node.get("inputs", {})
-            lit = lambda k: inp.get(k) if not isinstance(inp.get(k), list) else None  # noqa: E731
-            if ct.startswith("Empty") and "Latent" in ct and role == "base":
-                out.setdefault("width", lit("width"))
-                out.setdefault("height", lit("height"))
-            elif is_sampler(ct) and sampler_role(wf, nid) == role:
-                if role == "base":
-                    out.setdefault("steps", lit("steps"))
-                    out.setdefault("cfg", lit("cfg"))
-                else:
-                    out.setdefault("ref_steps", lit("steps"))
-                    out.setdefault("denoise", lit("denoise"))
-    return {k: v for k, v in out.items() if v is not None}
+def _rounded(pm: QPixmap, w: int, h: int, radius: float) -> QPixmap:
+    """``pm`` cover-cropped to w×h with rounded corners."""
+    out = QPixmap(w * 2, h * 2)
+    out.setDevicePixelRatio(2.0)
+    out.fill(Qt.GlobalColor.transparent)
+    p = QPainter(out)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(0, 0, w, h), radius, radius)
+    p.setClipPath(path)
+    draw_cover(p, QRectF(0, 0, w, h), pm)
+    p.end()
+    return out
 
 
 def _strip_template(prompt: str, template: Optional[str]) -> tuple:

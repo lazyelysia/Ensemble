@@ -22,6 +22,7 @@ ThumbRole = Qt.ItemDataRole.UserRole + 1    # QPixmap
 ParamsRole = Qt.ItemDataRole.UserRole + 2   # A1111 "parameters" text ("" if none)
 SeedRole = Qt.ItemDataRole.UserRole + 3     # str or None
 BadgeRole = Qt.ItemDataRole.UserRole + 4    # "1.25×" / "Refined" / None
+CharacterRole = Qt.ItemDataRole.UserRole + 5  # character id stored in the image, or None
 
 
 # ====================================================================== helpers
@@ -823,9 +824,32 @@ class HistoryFilter(QSortFilterProxyModel):
             if self._mode == 3 and "<lora:" not in params:
                 return False
         if self._words:
-            hay = f"{Path(path).name}\n{params}".lower()
+            char = self.character_names.get(idx.data(CharacterRole) or "", idx.data(CharacterRole) or "")
+            hay = f"{Path(path).name}\n{params}\n{char}".lower()
             return all(w in hay for w in self._words)
         return True
+
+    character_names: Dict[str, str] = {}  # id -> name, so a search for a character's name finds its images
+
+
+class CharacterImages(QSortFilterProxyModel):
+    """History items made with one character."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._id: Optional[str] = None
+
+    def set_character(self, cid: Optional[str]) -> None:
+        if hasattr(self, "beginFilterChange"):  # Qt 6.10+
+            self.beginFilterChange()
+            self._id = cid
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self._id = cid
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802 (Qt API)
+        return self._id is not None and self.sourceModel().index(row, 0, parent).data(CharacterRole) == self._id
 
 
 # ====================================================================== details panel
@@ -943,15 +967,15 @@ class DetailsPanel(QWidget):
 
 # ====================================================================== LoRA chain
 class LoraChain(Card):
-    """Ordered (LoRA, strength) rows. Override off = keep the workflow's LoRA nodes;
-    on and empty = remove all LoRAs."""
+    """Ordered (LoRA, strength) rows: exactly the LoRAs that are applied, in order.
+    ``changed`` fires on any edit."""
 
-    def __init__(self) -> None:
-        self.enable = Switch("Override")
-        self.enable.setToolTip("Off: keep the workflow's own LoRA nodes.\n"
-                               "On: apply this chain in order (empty removes all LoRAs).")
+    changed = Signal()
+
+    def __init__(self, title: str = "LoRA chain", empty_text: str = "No LoRAs.") -> None:
         self.add_btn = button("Add", "plus", "small")
-        super().__init__("LoRA chain", self.enable, self.add_btn)
+        super().__init__(title, self.add_btn)
+        self._empty_text = empty_text
         self.badge = label("0", 11, weight=QFont.Weight.DemiBold)
         self.badge.setObjectName("badge")
         self.head.insertWidget(1, self.badge)
@@ -962,29 +986,17 @@ class LoraChain(Card):
         self.lay.addLayout(self._box)
         self._empty = label("", 12, "muted", wrap=True)
         self._box.addWidget(self._empty)
-        self.add_btn.clicked.connect(lambda: self.add_row(self._names[0] if self._names else "", 1.0))
-        self.enable.toggled.connect(self._sync)
+        self.add_btn.clicked.connect(self._add_clicked)
         self._sync()
 
-    # Same interface as the old checkable group box.
-    def isChecked(self) -> bool:  # noqa: N802
-        return self.enable.isChecked()
-
-    def setChecked(self, on: bool) -> None:  # noqa: N802
-        self.enable.setChecked(on)
-        self._sync()
+    def _add_clicked(self) -> None:
+        self.add_row(self._names[0] if self._names else "", 1.0)
+        self.changed.emit()
 
     def _sync(self) -> None:
-        on = self.enable.isChecked()
-        for r in self._rows:
-            r.setEnabled(on)
-        self.add_btn.setEnabled(on)
-        self.badge.setText(str(len(self._rows)) if on else "off")
-        if not on:
-            self._empty.setText("Using the workflow's own LoRAs.")
-        else:
-            self._empty.setText("No LoRAs: the workflow's are removed.")
-        self._empty.setVisible(not on or not self._rows)
+        self.badge.setText(str(len(self._rows)))
+        self._empty.setText(self._empty_text)
+        self._empty.setVisible(not self._rows)
 
     def set_names(self, names: List[str]) -> None:
         self._names = list(names)
@@ -1020,6 +1032,7 @@ class LoraChain(Card):
         row.combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         row.combo.setFont(theme.font(12, mono=True))
         self._fill(row.combo, name)
+        row.combo.currentIndexChanged.connect(self.changed)
         top.addWidget(row.combo, 1)
         top.addSpacing(4)
         for icon_name, tip, fn in (("up", "Move up", lambda: self._move(row, -1)),
@@ -1041,6 +1054,7 @@ class LoraChain(Card):
         row.strength.setFixedWidth(64)
         row.strength.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.strength.setToolTip("Strength")
+        row.strength.valueChanged.connect(self.changed)
         slider = synced_slider(row.strength, 0.0, 2.0)
         slider.setAccessibleName("Strength")
         bottom.addWidget(slider, 1)
@@ -1057,21 +1071,26 @@ class LoraChain(Card):
             self._rows[i], self._rows[j] = self._rows[j], self._rows[i]
             self._box.removeWidget(row)
             self._box.insertWidget(j + 1, row)  # +1: the hint label is item 0
+            self.changed.emit()
 
-    def _remove(self, row: QFrame) -> None:
+    def _remove(self, row: QFrame, notify: bool = True) -> None:
         self._rows.remove(row)
         self._box.removeWidget(row)
         row.deleteLater()
         self._sync()
+        if notify:
+            self.changed.emit()
 
     def set_chain(self, loras: Optional[List[Tuple[str, float]]]) -> None:
-        for row in list(self._rows):
-            self._remove(row)
-        self.setChecked(loras is not None)
-        for name, strength in loras or []:
-            self.add_row(name, strength)
+        """Show ``loras`` (None: none). Doesn't fire ``changed``."""
+        self.blockSignals(True)
+        try:
+            for row in list(self._rows):
+                self._remove(row, notify=False)
+            for name, strength in loras or []:
+                self.add_row(name, strength)
+        finally:
+            self.blockSignals(False)
 
-    def chain(self) -> Optional[List[Tuple[str, float]]]:
-        if not self.isChecked():
-            return None
+    def chain(self) -> List[Tuple[str, float]]:
         return [(r.combo.currentData(), r.strength.value()) for r in self._rows if r.combo.currentData()]

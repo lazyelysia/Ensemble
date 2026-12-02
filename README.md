@@ -14,6 +14,8 @@ override with `ANIMA_PYTHON`).
 ./run.sh "..." -m my-model --lora my-lora:0.6 --steps 8 -W 832 -H 1216
 ./run.sh "..." --lora my-lora:0.6 --lora other-lora:0.4  # chain LoRAs, applied in order
 ./run.sh "..." --no-lora                            # remove all LoRAs
+./run.sh "rooftop at dawn" -C nyx                   # with a character: its base prompt, negative and LoRAs
+./run.sh --list characters
 ./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
 ./run.sh -i output/picture.png                      # upscale + refine an existing image
 ./run.sh -i output/picture.png --upscale-by 1 --denoise 0.3   # refine only, same size
@@ -40,28 +42,39 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 ```
 
 - Layout: an icon rail on the left switches between **Generate** (Ctrl+1: settings, viewer with a filmstrip of
-  recent images, and a Details / Queue panel) and **Gallery** (Ctrl+2: the output folder as a searchable grid,
-  filterable by txt2img / refined / with LoRAs). The menu button at the bottom of the rail has Open image,
-  the output folder options and Quit. The look (dark, teal accent) lives in `anima_generator/theme.py`.
-- The form starts from the config file (else the workflow JSON). A combo set to `(workflow's)` leaves that
-  setting to the workflow. A **LoRA chain** with Override off keeps the workflow's own LoRA nodes; on and empty
-  removes them (`--no-lora`). The reset button next to the panel title restores the config's values.
+  recent images, and a Details / Queue panel), **Characters** (Ctrl+2, see below), **Gallery** (Ctrl+3: the output
+  folder as a searchable grid, filterable by txt2img / refined / with LoRAs) and **Settings** (Ctrl+,). The menu
+  button at the bottom of the rail has Open image, the output folder options and Quit. The look (dark, teal accent)
+  lives in `anima_generator/theme.py`.
+- **The form is the config file.** It shows the config's values (where the config sets none, the workflow's own
+  value, so there is no "(workflow's)" option), and each change is written back into the config file in place,
+  comments kept, like the Discord bot's slash commands do. The CLI and the bot then use exactly what the GUI shows.
+  The file is watched: edits made in an editor or by the bot show up in the form. The **LoRA chain** is exactly the
+  LoRAs applied; an empty chain writes `loras = none`. The **Settings** page has the rest of the file: prompt
+  templates, the refine sampler, the output and characters folders, the workflows and `fast_disk`.
+- **Characters**: the prompt card starts with a character picker. With a character active, the prompt box is the
+  *scene*: the character's base prompt goes first, its negative additions are added and its LoRAs go first in
+  the chain. The Characters page shows each character's base prompt (copy button), negative, LoRAs, notes and the
+  images made with it; **Full prompt** copies the base prompt with the quality template. **New character**, or
+  right-click an image › **New character from image** (prefills its prompt, LoRAs and cover). Images record their
+  character, so searching the Gallery for a character's name finds them, and Load settings brings the character back.
 - **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
   A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
   running job through `Engine.interrupt()` and clears the queue.
 - **Upscale & refine → Each new image** is `--upscale`. **Upscale / refine** on a selected image is `-i`: it reuses
   the image's prompt, negative and seed, and its model and LoRAs unless "Refine with the image's own model and
   LoRAs" is unchecked.
-- **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template stripped),
-  negative, seed, model, LoRAs and, for txt2img images, size, steps and CFG into the form.
+- **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template and its
+  character's base prompt stripped), character, negative, seed, model, LoRAs and, for txt2img images, size, steps
+  and CFG into the form.
 - History shows the output folder, newest first. Drop images onto the window, or use Open image, to add others.
   Double-click a thumbnail to open the file. In the viewer, scroll to zoom (about the cursor), drag to pan,
   middle-click to toggle fit / 100%; keys `+` `-`, `0` fit, `1` actual pixels (100% = one image pixel per screen
   pixel), `←` `→` previous / next. The zoom button below the image has presets. Double-click the image (or F11) for
   fullscreen; Esc or double-click leaves it. Right-click for open, copy image, save as (Ctrl+Shift+S), zoom,
-  copy prompt / seed / path.
-- The prompt, negative, seed mode, output folder and window layout are remembered (`~/.config/anima-generator/anima-generator.conf`).
-  The other fields are read from the config file on each start.
+  copy prompt / seed / path, new character from image.
+- The prompt, negative, seed mode, active character and window layout are the window's own
+  (`~/.config/anima-generator/anima-generator.conf`); everything else is in the config file.
 - The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the
   window waits for it to unload the models (see Shutdown below).
 
@@ -69,7 +82,8 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 
 Each setting is taken from the first of these that sets it: CLI flags, then the config file, then the
 workflow JSON. The config file is the first of `--config`, `$ANIMA_CONFIG`, `./config.ini` and
-`~/.config/anima-generator/config.ini` that exists.
+`~/.config/anima-generator/config.ini` that exists, else the tracked `config.example.ini`. `config.ini` is
+gitignored: the GUI creates it from the example the first time it saves a change.
 It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so you can pass that file directly
 (`-c ../ComfyUI-DiscordBot/config.properties`):
 
@@ -83,6 +97,13 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[BASE_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler` | `--steps`, `--cfg`, `--sampler`, `--scheduler` |
 | `[REF_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler`, `denoise` (refine samplers) | `--ref-steps`, `--ref-cfg`, `--ref-sampler`, `--ref-scheduler`, `--denoise` |
 | `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
+| `[OUTPUT]` | `dir` (default `./output`) | `-o` |
+| `[CHARACTERS]` | `dir` (default `characters/` next to the config file) | `-C` / `--character` |
+| `[ENGINE]` | `fast_disk` (`true` / `false`) | `--fast-disk` |
+
+Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
+too (empty keeps the workflow's). The GUI writes this file (`settings.update_config`): it rewrites the keys that
+changed where they are and adds missing ones to the end of their section, keeping comments and everything else.
 
 Model, LoRA and VAE names may leave out the folder and extension, case-insensitively (`my-lora` →
 `anima/my-lora.safetensors`). A name that matches more than one file is an error. `settings.populate()`
@@ -100,6 +121,27 @@ the config's list), the workflow's LoRA nodes are removed and a new chain is ins
 workflow had no LoRA nodes, the chain goes straight after the model loader. Each LoRA becomes a
 `LoraLoaderModelOnly` node, or a `LoraLoader` (with the CLIP rewired through it) when the original LoRA node or a
 checkpoint loader carried CLIP. If no LoRAs are set, the workflow's own LoRA nodes are left as they are.
+
+## Characters
+
+A character is one TOML file in the characters folder; the file name is its id (kept when it is renamed):
+
+```toml
+name = "Nyx"
+description = "Night-shift courier"
+tags = ["original", "courier"]
+prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
+negative = "blonde hair"            # added to the negative prompt
+loras = ["nyx-lora:0.8"]        # go first in the LoRA chain
+cover = "nyx.jpg"                   # in the same folder; the GUI stores a downscaled copy
+notes = '''
+Works best at 0.7-0.85.'''
+```
+
+`-C NAME` (id or name, a unique prefix is enough) generates with it (`characters.compose`): the prompt becomes
+`<character prompt>, <prompt>, <pos template>`, its negative is appended to the negative, and its LoRAs are put in
+front of the chain (a LoRA in both keeps the character's strength). With `-i`, `-C` needs a prompt. Images made with
+a character carry its id in a `character` PNG text chunk, which `-i` refines keep.
 
 ## img2img / upscale
 
