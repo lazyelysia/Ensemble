@@ -4,12 +4,16 @@ thumbnails (delegate + filter), the image details panel and the LoRA chain edito
 from __future__ import annotations
 
 import html
+import math
 import re
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QModelIndex, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import (QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt,
+                            QThreadPool, QTimer, Signal)
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
@@ -724,11 +728,107 @@ class ProgressCard(QFrame):
 
 
 # ====================================================================== history thumbnails
+class HiResCache(QObject):
+    """Sharp pixmaps for tiles drawn bigger than their thumbnail. ``get`` returns what is
+    cached and, when that is too small, loads the image off the GUI thread at the size it
+    is drawn at (never past its own size); ``on_loaded`` runs when one arrives. The latest
+    request loads first, so scrolling past images doesn't hold up the ones in view, and the
+    least recently used pixmaps go once they pass ``BUDGET`` bytes."""
+
+    BUDGET = 384 * 2**20
+    QUEUE = 48   # most requests waiting at once; older ones are dropped
+    STEP = 128   # sizes are rounded up to this, so a zoom doesn't reload at every notch
+    _done = Signal(str, QImage, bool)
+
+    def __init__(self, on_loaded, parent=None) -> None:
+        super().__init__(parent)
+        self._on_loaded = on_loaded
+        self._cache: "OrderedDict[str, QPixmap]" = OrderedDict()
+        self._full: set = set()      # paths whose cached pixmap is the whole image
+        self._bytes = 0
+        self._lock = threading.Lock()
+        self._pending: "OrderedDict[str, QSize]" = OrderedDict()
+        self._loading: Dict[str, QSize] = {}
+        self._pool = QThreadPool(self)
+        self._pool.setMaxThreadCount(2)
+        self._done.connect(self._store)
+
+    def get(self, path: Optional[str], need: QSize) -> Optional[QPixmap]:
+        if not path:
+            return None
+        pm = self._cache.get(path)
+        if pm is not None:
+            self._cache.move_to_end(path)
+            if path in self._full or (pm.width() >= need.width() and pm.height() >= need.height()):
+                return pm
+        size = QSize(math.ceil(need.width() / self.STEP) * self.STEP, math.ceil(need.height() / self.STEP) * self.STEP)
+        with self._lock:
+            for queued in (self._loading.get(path), self._pending.get(path)):
+                if queued is not None and queued.width() >= size.width() and queued.height() >= size.height():
+                    if path in self._pending:
+                        self._pending.move_to_end(path)
+                    return pm
+            self._pending[path] = size
+            self._pending.move_to_end(path)
+            while len(self._pending) > self.QUEUE:
+                self._pending.popitem(last=False)
+        self._pool.start(self._load)
+        return pm
+
+    def _load(self) -> None:
+        """Worker thread: load the newest request."""
+        with self._lock:
+            if not self._pending:
+                return
+            path, size = self._pending.popitem(last=True)
+            self._loading[path] = size
+        reader = QImageReader(path)
+        reader.setAutoTransform(True)
+        own = reader.size()
+        full = True
+        if own.isValid():
+            target = own.scaled(size, Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            if target.width() < own.width():
+                reader.setScaledSize(target)
+                full = False
+        image = reader.read()
+        with self._lock:
+            self._loading.pop(path, None)
+        self._done.emit(path, image, full)
+
+    def _store(self, path: str, image: QImage, full: bool) -> None:
+        if image.isNull():
+            return
+        old = self._cache.get(path)
+        if old is not None and old.width() >= image.width() and not full:
+            return  # a bigger load finished first
+        if old is not None:
+            self._bytes -= old.width() * old.height() * 4
+        pm = QPixmap.fromImage(image)
+        self._cache[path] = pm
+        self._cache.move_to_end(path)
+        self._bytes += pm.width() * pm.height() * 4
+        (self._full.add if full else self._full.discard)(path)
+        while self._bytes > self.BUDGET and len(self._cache) > 1:
+            gone, old = self._cache.popitem(last=False)
+            self._full.discard(gone)
+            self._bytes -= old.width() * old.height() * 4
+        self._on_loaded()
+
+    def shutdown(self) -> None:
+        """Drop the queue and wait for loads in progress (call before the app quits)."""
+        with self._lock:
+            self._pending.clear()
+        self._pool.waitForDone()
+
+
 class ThumbDelegate(QStyledItemDelegate):
     """Rounded, cover-cropped thumbnails with a teal ring when selected. ``badges``
     adds the seed (bottom left) and refine badge (top right). With ``fit_height`` a tile
     is ``size``'s height times ``zoom`` and as wide as the image's own aspect ratio needs,
-    so the whole image shows (``size`` is used until the thumbnail has loaded)."""
+    so the whole image shows (``size`` is used until the thumbnail has loaded); with
+    ``feed_width`` set too, every tile is that wide and as tall as its image needs.
+    Given a ``hires`` cache, tiles bigger than their thumbnail draw a sharp copy."""
 
     PAD = 4  # gap between a tile's cell and its rounded frame
 
@@ -738,14 +838,21 @@ class ThumbDelegate(QStyledItemDelegate):
         self.badges = badges
         self.fit_height = fit_height
         self.zoom = 1.0
+        self.feed_width = 0
+        self.hires: Optional[HiResCache] = None
 
     def sizeHint(self, option, index) -> QSize:
-        h = round(self.size.height() * self.zoom)
         pm: Optional[QPixmap] = index.data(ThumbRole) if self.fit_height else None
+        aspect = (pm.width() / pm.height() if pm is not None and not pm.isNull()
+                  else self.size.width() / self.size.height())
+        if self.fit_height and self.feed_width:
+            inner = self.feed_width - 2 * self.PAD
+            return QSize(self.feed_width, max(1, round(inner / aspect)) + 2 * self.PAD)
+        h = round(self.size.height() * self.zoom)
         if pm is None or pm.isNull():
             return QSize(round(self.size.width() * self.zoom), h)
         inner = h - 2 * self.PAD
-        return QSize(max(1, round(inner * pm.width() / pm.height())) + 2 * self.PAD, h)
+        return QSize(max(1, round(inner * aspect)) + 2 * self.PAD, h)
 
     def paint(self, p: QPainter, option: QStyleOptionViewItem, index: QModelIndex) -> None:
         p.save()
@@ -757,6 +864,13 @@ class ThumbDelegate(QStyledItemDelegate):
         p.fillPath(path, QColor(theme.CARD))
         pm: Optional[QPixmap] = index.data(ThumbRole)
         if pm is not None and not pm.isNull():
+            if self.hires is not None:
+                dpr = p.device().devicePixelRatioF()
+                need = QSize(math.ceil(r.width() * dpr), math.ceil(r.height() * dpr))
+                if pm.width() < need.width() or pm.height() < need.height():
+                    sharp = self.hires.get(index.data(PathRole), need)
+                    if sharp is not None and sharp.width() > pm.width():
+                        pm = sharp
             # crop the pixmap to the tile's aspect ratio (cover)
             pw, ph = pm.width(), pm.height()
             ta = r.width() / r.height()
@@ -804,30 +918,81 @@ class ThumbDelegate(QStyledItemDelegate):
 class ThumbGrid(QListView):
     """A list view of ``ThumbDelegate`` tiles that Ctrl+scroll zooms (when its delegate
     has ``fit_height``), keeping the tile under the cursor in place. Its tiles take
-    each image's width, so they are laid out again whenever a thumbnail arrives."""
+    each image's width, so they are laid out again whenever a thumbnail arrives. Zoomed
+    in until a 1152×896 image fills the width, it becomes a feed: one image per row,
+    every one the view's width."""
 
-    ZOOM_MIN, ZOOM_MAX = 0.5, 1.6
+    ZOOM_MIN = 0.5
+    FEED = 100.0              # zoom setting that means "feed", however wide the view is
+    FEED_ASPECT = 1152 / 896  # the image shape whose filling the width starts the feed
+    SCROLL_STEP = 40          # px per scroll step (a wheel notch is usually 3 steps)
     zoom_changed = Signal(float)
 
+    def enable_hires(self) -> None:
+        """Draw tiles bigger than their thumbnails from sharp copies of the images."""
+        self.itemDelegate().hires = HiResCache(self.viewport().update, self)
+
+    def shutdown(self) -> None:
+        hires = self.itemDelegate().hires
+        if hires is not None:
+            hires.shutdown()
+
+    def is_feed(self) -> bool:
+        return self.itemDelegate().zoom >= self.feed_zoom()
+
+    def feed_zoom(self) -> float:
+        """The zoom at which a 1152×896 tile fills the width. Measured as if the scroll bar
+        showed, so it showing or hiding doesn't flip the view in and out of the feed."""
+        d = self.itemDelegate()
+        sb = self.verticalScrollBar()
+        width = self.viewport().width() - (0 if sb.isVisible() else sb.sizeHint().width()) - 2 * self.spacing()
+        inner = width - 2 * d.PAD
+        return max(self.ZOOM_MIN, (inner / self.FEED_ASPECT + 2 * d.PAD) / d.size.height())
+
     def zoom(self) -> float:
+        """The tiles' zoom as it shows now (the feed's own zoom while in the feed)."""
+        return min(self.itemDelegate().zoom, self.feed_zoom())
+
+    def zoom_setting(self) -> float:
+        """The zoom to remember: ``FEED`` for the feed, so it stays one at any width."""
         return self.itemDelegate().zoom
+
+    def restore_zoom(self, z: float) -> None:
+        self.itemDelegate().zoom = max(self.ZOOM_MIN, min(self.FEED, z))
+        self._sync_feed()
+        self.doItemsLayout()
+
+    def _sync_feed(self) -> None:
+        d = self.itemDelegate()
+        d.feed_width = max(1, self.viewport().width() - 2 * self.spacing()) if d.fit_height and self.is_feed() else 0
 
     def set_zoom(self, z: float, anchor: Optional[QPoint] = None) -> None:
         d = self.itemDelegate()
-        z = max(self.ZOOM_MIN, min(self.ZOOM_MAX, z))
-        if abs(z - d.zoom) < 1e-3:
+        z = max(self.ZOOM_MIN, z)
+        if z >= self.feed_zoom() - 1e-3:
+            z = self.FEED
+        if abs(z - d.zoom) < 1e-3 or (z == self.FEED and self.is_feed()):
             return
         idx = self.indexAt(anchor) if anchor is not None else QModelIndex()
         if idx.isValid():
             r = self.visualRect(idx)
             fy = (anchor.y() - r.top()) / max(1, r.height())
         d.zoom = z
+        self._sync_feed()
         self.doItemsLayout()
         if idx.isValid():
             r = self.visualRect(idx)
             sb = self.verticalScrollBar()
             sb.setValue(sb.value() + round(r.top() + fy * r.height() - anchor.y()))
-        self.zoom_changed.emit(z)
+        self.zoom_changed.emit(self.zoom())
+
+    def resizeEvent(self, event) -> None:
+        was = self.itemDelegate().feed_width
+        self._sync_feed()
+        super().resizeEvent(event)
+        if bool(was) != bool(self.itemDelegate().feed_width):
+            self.doItemsLayout()
+            self.zoom_changed.emit(self.zoom())
 
     def wheelEvent(self, event) -> None:
         if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier) or not self.itemDelegate().fit_height:
@@ -837,6 +1002,12 @@ class ThumbGrid(QListView):
         steps = event.angleDelta().y() / 120  # touchpads send fractions of a notch
         if steps:
             self.set_zoom(self.zoom() * 1.12 ** steps, event.position().toPoint())
+
+    def updateGeometries(self) -> None:  # noqa: N802 (Qt API)
+        # Qt makes a scroll step one tile tall, so a wheel notch jumps further the bigger
+        # the tiles; keep it a fixed distance at any zoom instead.
+        super().updateGeometries()
+        self.verticalScrollBar().setSingleStep(self.SCROLL_STEP)
 
     def dataChanged(self, top_left, bottom_right, roles=()) -> None:  # noqa: N802 (Qt API)
         super().dataChanged(top_left, bottom_right, roles)

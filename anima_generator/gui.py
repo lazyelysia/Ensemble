@@ -1224,13 +1224,15 @@ class MainWindow(QMainWindow):
         mv.addWidget(header)
 
         self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery", fit_height=True)
-        self.gallery.setToolTip("Ctrl+scroll to zoom")
+        self.gallery.setToolTip("Ctrl+scroll to zoom; zoom in far enough for one image per row")
+        self.gallery.enable_hires()
         self.gallery.setModel(self.proxy)
         self.gallery.setViewMode(QListView.ViewMode.IconMode)
         self.gallery.setResizeMode(QListView.ResizeMode.Adjust)
         self.gallery.setWrapping(True)
         self.gallery.setSpacing(4)
         self.gallery.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.gallery.selectionModel().currentChanged.connect(
             lambda cur, _prev: self._on_view_current(self.proxy.mapToSource(cur)))
         self.gallery_empty = label("", 13, "muted", wrap=True)
@@ -2101,7 +2103,7 @@ class MainWindow(QMainWindow):
         self.seed.setText(q.value("seed", "") or "")
         self.upscale.setChecked(q.value("upscale", False, type=bool))
         self.use_image_models.setChecked(q.value("use_image_models", True, type=bool))
-        self.gallery.set_zoom(q.value("gallery/zoom", 1.0, type=float))
+        self.gallery.restore_zoom(q.value("gallery/zoom", 1.0, type=float))
         self._update_template_hint()
 
     def closeEvent(self, event) -> None:
@@ -2115,7 +2117,7 @@ class MainWindow(QMainWindow):
         q.setValue("seed", self.seed.text())
         q.setValue("upscale", self.upscale.isChecked())
         q.setValue("use_image_models", self.use_image_models.isChecked())
-        q.setValue("gallery/zoom", self.gallery.zoom())
+        q.setValue("gallery/zoom", self.gallery.zoom_setting())
         self._write_config()
         q.sync()
         if self.fs_view is not None:
@@ -2129,6 +2131,7 @@ class MainWindow(QMainWindow):
         self.worker.wait()
         for loader in list(self.loaders):
             loader.wait()
+        self.gallery.shutdown()
         event.accept()
 
 
