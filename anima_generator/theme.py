@@ -89,6 +89,8 @@ ICONS = {
     "reset": '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
     "back": '<path d="M19 12H5M11 6l-6 6 6 6"/>',
     "up": '<path d="M6 15l6-6 6 6"/>',
+    "left": '<path d="M15 6l-6 6 6 6"/>',
+    "right": '<path d="M9 6l6 6-6 6"/>',
     "down": '<path d="M6 9l6 6 6-6"/>',
     "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
@@ -272,6 +274,10 @@ QToolButton { background: transparent; border: 1px solid transparent; border-rad
 QToolButton:hover { background: #1f2630; }
 QToolButton:pressed { background: #1a2029; }
 QToolButton[outlined="true"] { border-color: @INPUT_BORDER; }
+QWidget#lightbox QToolButton { background: rgba(23, 28, 36, 200); border: 1px solid @RAISED_BORDER; }
+QWidget#lightbox QToolButton:hover { background: @HOVER; border-color: #3a4554; }
+QWidget#lightbox QToolButton:pressed { background: @RAISED; }
+QWidget#lightbox QToolButton:disabled { background: rgba(23, 28, 36, 110); border-color: @LINE; }
 QToolButton#zoomButton { border-color: @INPUT_BORDER; padding: 0 10px; color: @TEXT2; }
 QToolButton#zoomButton::menu-indicator { image: none; width: 0; }
 QToolButton[variant="aspect"] { background: @PANEL; border: 1px solid @INPUT_BORDER; border-radius: 8px; color: @TEXT2;

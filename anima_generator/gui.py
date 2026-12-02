@@ -56,7 +56,7 @@ from .pipeline import copy_workflow, find_installed, inherit, load_source, save_
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
                        effective_settings, load_settings, populate, resolve_names, update_config)
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
-                      ImageCanvas, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
+                      ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
 from .workflow import get_loras, load_workflow
@@ -592,6 +592,7 @@ class MainWindow(QMainWindow):
         h.addWidget(self.pages, 1)
         self.setCentralWidget(root)
         self._build_status_bar()
+        self._build_lightbox()
         self.resize(1440, 900)
 
         for w in (self.generate_btn, self.model, self.vae, self.sampler, self.scheduler, self.upscale_model,
@@ -647,6 +648,7 @@ class MainWindow(QMainWindow):
         return rail
 
     def _show_page(self, i: int) -> None:
+        self.lightbox.close_box()
         if i == PAGE_GALLERY:
             self._set_gallery_character(None)
         self.pages.setCurrentIndex(i)
@@ -1092,7 +1094,8 @@ class MainWindow(QMainWindow):
             self.kind_chip.setVisible(not compact and bool(self.kind_chip.text()))
 
     def _history_view(self, size: QSize, badges: bool, name: str, fit_height: bool = False) -> ThumbGrid:
-        """A thumbnail list; ``fit_height`` tiles keep each image's aspect ratio (see ThumbDelegate)."""
+        """A thumbnail list; ``fit_height`` tiles keep each image's aspect ratio (see ThumbDelegate).
+        Double-click opens the image in the lightbox."""
         lv = ThumbGrid()
         lv.setObjectName(name)
         lv.setItemDelegate(ThumbDelegate(size, badges, lv, fit_height=fit_height))
@@ -1103,7 +1106,7 @@ class MainWindow(QMainWindow):
         lv.setMouseTracking(True)
         lv.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         lv.customContextMenuRequested.connect(lambda pos: self._view_menu(lv, pos))
-        lv.doubleClicked.connect(lambda _idx: self._open_current())
+        lv.doubleClicked.connect(self._open_lightbox)
         return lv
 
     def _build_side_panel(self) -> QFrame:
@@ -1648,10 +1651,6 @@ class MainWindow(QMainWindow):
             self._show_current()
         self.statusBar().showMessage(f"Saving to {self.out_dir}", 5000)
 
-    def _open_current(self) -> None:
-        if self.current_path:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(self.current_path))
-
     def _reveal_current(self) -> None:
         folder = Path(self.current_path).parent if self.current_path else self.out_dir
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
@@ -1713,16 +1712,43 @@ class MainWindow(QMainWindow):
         fs.activateWindow()
         fs.setFocus()
 
-    def _step_current(self, delta: int) -> None:
-        """Previous / next image in the filmstrip, or in the filtered grid on the Gallery page."""
-        item = self.items.get(self.current_path) if self.current_path else None
-        if item is None:
-            return
+    # the lightbox: the current image over the darkened window, from the filmstrip or the Gallery grid
+    def _build_lightbox(self) -> None:
+        lb = self.lightbox = Lightbox(self)
+        lb.step_requested.connect(self._step_current)
+        lb.closed.connect(
+            lambda: (self.gallery if self.pages.currentIndex() == PAGE_GALLERY else self.strip).setFocus())
+        lb.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        lb.canvas.customContextMenuRequested.connect(
+            lambda pos: self._image_menu(lb.canvas.mapToGlobal(pos), lb.canvas))
+        lb.canvas.fullscreen_requested.connect(self._toggle_fullscreen)
+
+    def _open_lightbox(self, idx: QModelIndex) -> None:
+        """Double-click in the filmstrip (a history index) or the Gallery grid (a proxy index)."""
+        self._set_current((self.proxy.mapToSource(idx) if idx.model() is self.proxy else idx).data(PathRole))
+        if self.current_path:
+            self.lightbox.open_box()
+            self._show_current()
+
+    def _browse_position(self) -> tuple:
+        """(model, row of the current image in it or -1): the filmstrip's history, or the
+        filtered grid on the Gallery page."""
         gallery = self.pages.currentIndex() == PAGE_GALLERY
         model = self.proxy if gallery else self.history
-        idx = self.proxy.mapFromSource(item.index()) if gallery else item.index()
-        if idx.isValid() and 0 <= idx.row() + delta < model.rowCount():
-            self._set_current(model.index(idx.row() + delta, 0).data(PathRole))
+        item = self.items.get(self.current_path) if self.current_path else None
+        idx = QModelIndex() if item is None else self.proxy.mapFromSource(item.index()) if gallery else item.index()
+        return model, (idx.row() if idx.isValid() else -1)
+
+    def _lightbox_position(self) -> tuple:
+        """(row, count) for the lightbox caption."""
+        model, row = self._browse_position()
+        return row, model.rowCount()
+
+    def _step_current(self, delta: int) -> None:
+        """Previous / next image in the filmstrip, or in the filtered grid on the Gallery page."""
+        model, row = self._browse_position()
+        if row >= 0 and 0 <= row + delta < model.rowCount():
+            self._set_current(model.index(row + delta, 0).data(PathRole))
 
     def _copy_image(self) -> None:
         pm = self.view.pixmap()
@@ -1952,7 +1978,9 @@ class MainWindow(QMainWindow):
         self._update_image_actions()
         path = self.current_path
         canvases, panels = (self.view, self.g_view), (self.details, self.g_details)
+        lightbox = self.lightbox.isVisible()
         if path is None:
+            self.lightbox.close_box()
             if self.fs_view is not None:
                 self.fs_view.close()
             for c in canvases:
@@ -1974,6 +2002,8 @@ class MainWindow(QMainWindow):
                 c.clear_image(f"Can't read {name}")
             for d in panels:
                 d.clear(f"Can't read {name}")
+            if lightbox:
+                self.lightbox.set_unreadable(path, *self._lightbox_position())
             self.kind_chip.hide()
             return
         params = image.text("parameters")
@@ -1986,6 +2016,8 @@ class MainWindow(QMainWindow):
         if self.fs_view is not None:
             self.fs_view.set_pixmap(pm, path)
             self.fs_view.setWindowTitle(name)
+        if lightbox:
+            self.lightbox.set_pixmap(pm, path, *self._lightbox_position())
         for d in panels:
             d.show_info(path, image.size(), params)
         details = parse_parameters(params)["details"]

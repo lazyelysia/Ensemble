@@ -11,8 +11,8 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from PySide6.QtCore import (QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt,
-                            QThreadPool, QTimer, Signal)
+from PySide6.QtCore import (QEvent, QModelIndex, QObject, QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel,
+                            Qt, QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
@@ -406,6 +406,10 @@ class ImageCanvas(QWidget):
     def _has_image(self) -> bool:
         return self._pm is not None and not self._pm.isNull()
 
+    def image_rect(self) -> QRectF:
+        """Where the image is drawn, in widget coordinates (empty with no image)."""
+        return self._image_rect() if self._has_image() else QRectF()
+
     # ---------------------------------------------------------- overlay
     def set_overlay(self, w: QWidget) -> None:
         self._overlay = w
@@ -681,6 +685,135 @@ class ImageCanvas(QWidget):
             self.close()
         else:
             super().keyPressEvent(event)
+
+
+class Lightbox(QWidget):
+    """The Gallery's in-window viewer: darkens the whole window and shows one image fitted
+    (scroll zooms and drag pans, as in ImageCanvas) between previous / next arrows, with
+    its file name and position below. Left / Right or the arrows step; Escape, the close
+    button or a click on the dark backdrop closes it. It covers its parent and follows its size."""
+
+    step_requested = Signal(int)
+    closed = Signal()
+
+    SIDE = 96     # room for the arrows either side of the image
+    TOP = 64
+    BOTTOM = 72   # room for the caption
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setObjectName("lightbox")
+        self.canvas = ImageCanvas(dots=False, placeholder="")
+        self.canvas.setParent(self)
+        self.canvas.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.canvas.step_requested.connect(self.step_requested)
+        self.prev_btn = self._button("left", "Previous image (Left)", 56, 26)
+        self.prev_btn.clicked.connect(lambda: self.step_requested.emit(-1))
+        self.next_btn = self._button("right", "Next image (Right)", 56, 26)
+        self.next_btn.clicked.connect(lambda: self.step_requested.emit(1))
+        self.close_btn = self._button("x", "Close (Esc)", 40, 18)
+        self.close_btn.clicked.connect(self.close_box)
+        self.caption = QWidget(self)
+        cl = QHBoxLayout(self.caption)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(12)
+        self.name = ElidedLabel("", Qt.TextElideMode.ElideMiddle)
+        self.name.setFont(theme.font(13, mono=True))
+        set_tone(self.name, "strong")
+        self.counter = label("", 12, "muted", mono=True)
+        cl.addStretch(1)
+        cl.addWidget(self.name)
+        cl.addWidget(self.counter)
+        cl.addStretch(1)
+        parent.installEventFilter(self)
+        self.hide()
+
+    def _button(self, name: str, tip: str, size: int, icon_size: int) -> QToolButton:
+        b = icon_button(name, tip, size=size, icon_size=icon_size, color=theme.TEXT)
+        b.setParent(self)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # keep the keys on the canvas
+        b.setStyleSheet(f"border-radius: {size // 2}px;")
+        return b
+
+    # ---------------------------------------------------------- state
+    def open_box(self) -> None:
+        self.setGeometry(self.parentWidget().rect())
+        self.show()
+        self.raise_()
+        self.canvas.setFocus()
+
+    def close_box(self) -> None:
+        if self.isVisible():
+            self.hide()
+            self.closed.emit()
+
+    def set_pixmap(self, pm: QPixmap, path: str, row: int, count: int) -> None:
+        """Show ``path``, the ``row``-th of ``count`` images (row -1: not in the list)."""
+        self.canvas.set_pixmap(pm, path)
+        self._caption(Path(path).name, row, count)
+
+    def set_unreadable(self, path: str, row: int, count: int) -> None:
+        name = Path(path).name
+        self.canvas.clear_image(f"Can't read {name}")
+        self._caption(name, row, count)
+
+    def _caption(self, name: str, row: int, count: int) -> None:
+        self.name.setText(name)
+        self.counter.setText(f"{row + 1} / {count}" if row >= 0 else "")
+        self.prev_btn.setEnabled(row > 0)
+        self.next_btn.setEnabled(0 <= row < count - 1)
+        self._layout()
+
+    # ---------------------------------------------------------- layout and painting
+    def _layout(self) -> None:
+        w, h = self.width(), self.height()
+        self.canvas.setGeometry(self.SIDE, self.TOP, max(1, w - 2 * self.SIDE), max(1, h - self.TOP - self.BOTTOM))
+        for b, x in ((self.prev_btn, 24), (self.next_btn, w - 24 - self.next_btn.width())):
+            b.move(x, (h - b.height()) // 2)
+        self.close_btn.move(w - 20 - self.close_btn.width(), 16)
+        self.name.setMaximumWidth(max(80, w - 2 * self.SIDE - 120))
+        ch = self.caption.sizeHint().height()
+        self.caption.setGeometry(self.SIDE, h - (self.BOTTOM + ch) // 2, max(1, w - 2 * self.SIDE), ch)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._layout()
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.parentWidget() and event.type() == QEvent.Type.Resize and self.isVisible():
+            self.setGeometry(obj.rect())
+        return False
+
+    def paintEvent(self, event) -> None:
+        QPainter(self).fillRect(self.rect(), QColor(4, 6, 9, 222))
+
+    # ---------------------------------------------------------- input
+    def event(self, event) -> bool:
+        # Escape and the arrows belong to the lightbox while it is open, not to the
+        # window's shortcuts (Escape there cancels the running job).
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() in (
+                Qt.Key.Key_Escape, Qt.Key.Key_Left, Qt.Key.Key_Right):
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_Escape:
+            self.close_box()
+        elif key in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            self.step_requested.emit(-1 if key == Qt.Key.Key_Left else 1)
+        else:
+            super().keyPressEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        # presses the canvas doesn't use arrive here; one on the image itself does nothing
+        pos = event.position().toPoint()
+        on_image = (self.canvas.geometry().contains(pos)
+                    and self.canvas.image_rect().contains(QPointF(self.canvas.mapFrom(self, pos))))
+        if event.button() == Qt.MouseButton.LeftButton and not on_image:
+            self.close_box()
+        event.accept()
 
 
 class ProgressCard(QFrame):
