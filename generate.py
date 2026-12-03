@@ -6,6 +6,8 @@
     ./generate.py "..." --upscale                 # generate, then upscale + refine the result
     ./generate.py -i output/picture.png           # upscale + refine an existing image
     ./generate.py "rooftop at dawn" -C nyx        # with a character's base prompt and LoRAs
+    ./generate.py --list trash                    # the GUI's Recently deleted images and their size
+    ./generate.py --empty-trash --older-than 30   # delete images trashed over 30 days ago for good
 
 Settings come from the workflow JSON, then the config file (config.ini, see
 anima_generator/settings.py), then these flags. Model, LoRA and VAE names may be
@@ -23,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from anima_generator import characters
+from anima_generator import characters, trash
 from anima_generator.engine import Engine, WorkflowError, find_comfy_dir
 from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
@@ -34,7 +36,7 @@ from anima_generator.workflow import get_loras, load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
             "vaes": "vae", "text-encoders": "text_encoders", "upscalers": "upscale_models",
-            "samplers": None, "schedulers": None, "characters": None}
+            "samplers": None, "schedulers": None, "characters": None, "trash": None}
 
 # Flag name -> Settings field, for flags that override a setting directly.
 SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "text_encoder", "width", "height", "steps",
@@ -100,6 +102,13 @@ def main() -> int:
     u.add_argument("--ref-scheduler", help="refine scheduler (default: --scheduler)")
 
     ap.add_argument("--list", choices=sorted(LISTABLE), help="list available names and exit")
+
+    t = ap.add_argument_group("trash (the GUI's Recently deleted page; no ComfyUI load)")
+    t.add_argument("--empty-trash", action="store_true",
+                   help="delete the images in the trash for good, after asking")
+    t.add_argument("--older-than", type=float, metavar="DAYS",
+                   help="with --empty-trash or --list trash: only images trashed more than DAYS days ago")
+    t.add_argument("-y", "--yes", action="store_true", help="with --empty-trash: don't ask")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the populated workflow JSON and exit, without loading ComfyUI "
                          "(names are not resolved)")
@@ -113,6 +122,14 @@ def main() -> int:
 
     logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)s %(message)s", datefmt="%H:%M:%S")
+    if a.older_than is not None and not (a.empty_trash or a.list == "trash"):
+        ap.error("--older-than goes with --empty-trash or --list trash")
+    if a.older_than is not None and a.older_than < 0:
+        ap.error("--older-than must be 0 or more")
+    if a.list == "trash" or a.empty_trash:
+        if a.list and a.list != "trash" or a.prompt is not None or a.img2img or a.character:
+            ap.error("--list trash and --empty-trash don't combine with generating or other lists")
+        return _trash_command(a)
     if a.prompt is None and not a.list and not a.img2img and not a.character:
         ap.error("a prompt is required (or an input image with -i, or a character with -C)")
     if a.character and a.img2img and a.prompt is None:
@@ -272,6 +289,58 @@ def main() -> int:
         print(f"\nerror: {e}", file=sys.stderr)
         return 1
     return 0
+
+
+def _trash_command(a) -> int:
+    """--list trash / --empty-trash: the trash folder is fixed, so no config or ComfyUI is needed."""
+    tr = trash.Trash(trash.DEFAULT_DIR)
+    entries = tr.entries()
+    if a.older_than is not None:
+        cutoff = time.time() - a.older_than * 86400
+        entries = [e for e in entries if e.deleted < cutoff]
+    n, size = len(entries), trash.human_size(sum(e.size for e in entries))
+    what = f"{n} image{'s' if n != 1 else ''}"
+    scope = f" trashed over {a.older_than:g} days ago" if a.older_than is not None else ""
+
+    if not entries:
+        print(f"Nothing in the trash{scope}.")
+        return 0
+    if a.list == "trash":
+        width = max(len(e.path.name) for e in entries)
+        now = time.time()
+        for e in entries:
+            where = _short(e.original.parent) if e.original else "(original folder unknown)"
+            print(f"{e.path.name:<{width}}  {trash.human_size(e.size):>9}  {trash.ago(e.deleted, now):>8}  {where}")
+        print(f"{what}{scope} · {size} · {_short(tr.folder)}")
+        return 0
+
+    if not a.yes:
+        if not sys.stdin.isatty():
+            print("error: --empty-trash asks before deleting; pass -y to skip that when not "
+                  "at a terminal", file=sys.stderr)
+            return 1
+        try:
+            answer = input(f"Delete {what}{scope} ({size}) for good? This can't be undone. [y/N] ")
+        except EOFError:
+            answer = ""
+        if answer.strip().lower() not in ("y", "yes"):
+            print("Nothing deleted.")
+            return 0
+    gone = tr.delete(entries)
+    freed = trash.human_size(sum(e.size for e in gone))
+    print(f"Deleted {len(gone)} image{'s' if len(gone) != 1 else ''} for good, freed {freed}.")
+    if len(gone) < n:
+        print(f"error: {n - len(gone)} couldn't be deleted", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _short(path: Path) -> str:
+    """``path`` relative to the current folder when it is inside it."""
+    try:
+        return str(path.relative_to(Path.cwd())) or "."
+    except ValueError:
+        return str(path)
 
 
 def _inherit(settings: Settings, src: Source, a, list_files=None) -> Settings:

@@ -31,7 +31,13 @@ python = ~/ComfyUI/venv/bin/python
 ./run.sh --list loras                               # also: models, checkpoints, vaes, text-encoders, upscalers, samplers, schedulers
 ./run.sh "..." --dry-run                            # print the populated workflow JSON, don't load ComfyUI
 ./run.sh "..." --fast-disk                          # read model weights from disk instead of copying them into RAM
+./run.sh --list trash                               # the GUI's Recently deleted images, their age and size
+./run.sh --empty-trash                              # delete them for good (asks; -y to skip, e.g. in scripts)
+./run.sh --empty-trash --older-than 30              # only images trashed more than 30 days ago
 ```
+
+The trash commands don't load ComfyUI or read the config. Without `-y`, `--empty-trash` refuses to run when
+stdin isn't a terminal. `--older-than DAYS` also filters `--list trash`.
 
 **RAM.** By default ComfyUI copies the model weights into RAM unless it detects the model disk as fast
 NVMe (about 8 GB peak for txt2img + upscale with the default models). `--fast-disk` keeps them backed by
@@ -85,6 +91,9 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   pixel), `←` `→` previous / next. The zoom button below the image has presets. Double-click the image (or F11) for
   fullscreen; Esc or double-click leaves it. Right-click for open, copy image, save as (Ctrl+Shift+S), zoom,
   copy prompt / seed / path, new character from image.
+- **Deleting** an image (Gallery tile's trash button, Delete key, right-click › Move to trash) moves it to
+  `trash/` in the project folder. **Recently deleted** (Ctrl+4) shows how much space the trash takes, and restores
+  images to where they were or deletes them for good. It never empties itself; use Empty trash or `--empty-trash`.
 - The prompt, negative, seed mode, active character and window layout are the window's own
   (`~/.config/anima-generator/anima-generator.conf`); everything else is in the config file.
 - The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the

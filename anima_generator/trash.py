@@ -31,6 +31,28 @@ class Entry:
     path: Path                  # the file in the trash
     original: Optional[Path]    # where it came from (None if unknown)
     deleted: float              # when it was trashed (unix time)
+    size: int = 0               # file size in bytes
+
+
+def human_size(n: float) -> str:
+    """``84.2 MB`` style, in powers of 1000 like file managers."""
+    for unit in ("bytes", "KB", "MB", "GB"):
+        if n < 1000 or unit == "GB":
+            break
+        n /= 1000
+    return f"{int(n)} {unit}" if unit == "bytes" else f"{n:.1f} {unit}"
+
+
+def ago(t: float, now: Optional[float] = None) -> str:
+    """``5m ago`` style age of unix time ``t``."""
+    s = max(0.0, (now or time.time()) - t)
+    if s < 60:
+        return "just now"
+    if s < 3600:
+        return f"{int(s // 60)}m ago"
+    if s < 86400:
+        return f"{int(s // 3600)}h ago"
+    return f"{int(s // 86400)}d ago"
 
 
 def unique_path(path: Path) -> Path:
@@ -64,12 +86,14 @@ class Trash:
         info = info if isinstance(info, dict) else {}
         original = info.get("original")
         deleted = info.get("deleted")
+        try:
+            st = path.stat()
+            size, mtime = st.st_size, st.st_mtime
+        except OSError:
+            size, mtime = 0, 0.0
         if not isinstance(deleted, (int, float)):
-            try:
-                deleted = path.stat().st_mtime
-            except OSError:
-                deleted = 0.0
-        return Entry(path, Path(original) if isinstance(original, str) and original else None, float(deleted))
+            deleted = mtime
+        return Entry(path, Path(original) if isinstance(original, str) and original else None, float(deleted), size)
 
     # ------------------------------------------------------------------ queries
     def entries(self) -> List[Entry]:
@@ -80,6 +104,10 @@ class Trash:
             return []
         data = self._read()
         return sorted((self._entry(p, data.get(p.name)) for p in files), key=lambda e: e.deleted, reverse=True)
+
+    def total_size(self) -> int:
+        """Bytes the images in the trash take."""
+        return sum(e.size for e in self.entries())
 
     # ------------------------------------------------------------------ changes
     def move_in(self, paths: List[Path]) -> List[Tuple[Path, Entry]]:
@@ -99,7 +127,11 @@ class Trash:
                 continue
             original = p.absolute()
             data[dest.name] = {"original": str(original), "deleted": now}
-            moved.append((p, Entry(dest, original, now)))
+            try:
+                size = dest.stat().st_size
+            except OSError:
+                size = 0
+            moved.append((p, Entry(dest, original, now, size)))
         if moved:
             self._write(data)
         elif error is not None:
@@ -144,3 +176,12 @@ class Trash:
         if gone:
             self._write(data)
         return gone
+
+    def empty(self, older_than: Optional[float] = None) -> List[Entry]:
+        """Delete every image for good, or only those trashed more than ``older_than`` seconds
+        ago. Returns the ones that are gone."""
+        entries = self.entries()
+        if older_than is not None:
+            cutoff = time.time() - older_than
+            entries = [e for e in entries if e.deleted < cutoff]
+        return self.delete(entries) if entries else []

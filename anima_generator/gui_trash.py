@@ -16,21 +16,10 @@ from PySide6.QtGui import QDesktopServices, QFont, QImage, QPixmap, QStandardIte
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QMenu, QMessageBox, QVBoxLayout, QWidget)
 
 from . import theme
-from .trash import Entry, Trash
+from .trash import Entry, Trash, ago, human_size
 from .widgets import ElidedLabel, PathRole, SeedRole, ThumbDelegate, ThumbGrid, ThumbRole, button, label, set_tone
 
 EntryRole = Qt.ItemDataRole.UserRole + 10  # trash.Entry
-
-
-def ago(t: float, now: Optional[float] = None) -> str:
-    s = max(0.0, (now or time.time()) - t)
-    if s < 60:
-        return "just now"
-    if s < 3600:
-        return f"{int(s // 60)}m ago"
-    if s < 86400:
-        return f"{int(s // 3600)}h ago"
-    return f"{int(s // 86400)}d ago"
 
 
 class TrashPage(QWidget):
@@ -148,7 +137,7 @@ class TrashPage(QWidget):
         item.setData(ago(e.deleted), SeedRole)
         where = f"From {e.original.parent}" if e.original else "Original folder unknown"
         when = datetime.fromtimestamp(e.deleted).strftime("%Y-%m-%d %H:%M") if e.deleted else "?"
-        item.setToolTip(f"{e.path.name}\n{where}\nDeleted {when}")
+        item.setToolTip(f"{e.path.name} · {human_size(e.size)}\n{where}\nDeleted {when}")
         self.items[str(e.path)] = item
         return item
 
@@ -157,11 +146,15 @@ class TrashPage(QWidget):
         empty = n == 0
         self.grid.setVisible(not empty)
         self.empty_label.setVisible(empty)
-        self.sub.setText(f"{n} image{'s' if n != 1 else ''} · {self.trash.folder}")
+        size = human_size(sum(e.size for e in self._entries()))
+        self.sub.setText(f"{n} image{'s' if n != 1 else ''} · {size} · {self.trash.folder}")
         has_sel = bool(self.grid.selectionModel().selectedIndexes())
         self.restore_btn.setEnabled(has_sel)
         self.delete_btn.setEnabled(has_sel)
         self.empty_btn.setEnabled(not empty)
+
+    def _entries(self) -> List[Entry]:
+        return [self.model.item(r).data(EntryRole) for r in range(self.model.rowCount())]
 
     def _take(self, entries: List[Entry]) -> None:
         for e in entries:
@@ -189,19 +182,27 @@ class TrashPage(QWidget):
 
     def delete(self, rows: List[QModelIndex]) -> None:
         entries = [r.data(EntryRole) for r in rows if r.isValid()]
-        if entries and self._confirm(len(entries)):
-            self._take(self.trash.delete(entries))
+        if entries and self._confirm(entries):
+            self._deleted(self.trash.delete(entries))
 
     def empty(self) -> None:
-        entries = [self.model.item(r).data(EntryRole) for r in range(self.model.rowCount())]
-        if entries and self._confirm(len(entries), everything=True):
-            self._take(self.trash.delete(entries))
+        entries = self._entries()
+        if entries and self._confirm(entries, everything=True):
+            self._deleted(self.trash.empty())
 
-    def _confirm(self, n: int, everything: bool = False) -> bool:
+    def _deleted(self, gone: List[Entry]) -> None:
+        self._take(gone)
+        n = len(gone)
+        self.status.emit(f"Deleted {n} image{'s' if n != 1 else ''} for good, freed "
+                         f"{human_size(sum(e.size for e in gone))}")
+
+    def _confirm(self, entries: List[Entry], everything: bool = False) -> bool:
+        n = len(entries)
         what = (f"all {n} images" if n > 1 else "the image") if everything else \
             (f"{n} images" if n > 1 else "this image")
+        size = human_size(sum(e.size for e in entries))
         box = QMessageBox(QMessageBox.Icon.Warning, "Delete for good",
-                          f"Delete {what} for good?\n\nThis can't be undone.", parent=self)
+                          f"Delete {what} for good? This frees {size}.\n\nThis can't be undone.", parent=self)
         ok = box.addButton("Delete", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton(QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
