@@ -2,6 +2,7 @@ output/
 __pycache__/
 *.pyc
 handover.md
+notes/
 deps/
 ui-inspo/
 config.ini
