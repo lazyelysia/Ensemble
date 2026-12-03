@@ -28,16 +28,17 @@ from anima_generator.engine import Engine, WorkflowError, find_comfy_dir
 from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
 from anima_generator.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
-                                      load_settings, parse_loras, populate, resolve_names)
+                                      load_settings, missing_models, parse_loras, populate,
+                                      resolve_names)
 from anima_generator.workflow import get_loras, load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
-            "vaes": "vae", "upscalers": "upscale_models", "samplers": None, "schedulers": None,
-            "characters": None}
+            "vaes": "vae", "text-encoders": "text_encoders", "upscalers": "upscale_models",
+            "samplers": None, "schedulers": None, "characters": None}
 
 # Flag name -> Settings field, for flags that override a setting directly.
-SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "width", "height", "steps", "cfg",
-                 "sampler", "scheduler", "ref_steps", "ref_cfg", "ref_sampler", "ref_scheduler", "denoise",
+SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "text_encoder", "width", "height", "steps",
+                 "cfg", "sampler", "scheduler", "ref_steps", "ref_cfg", "ref_sampler", "ref_scheduler", "denoise",
                  "img2img_workflow", "upscale_by", "upscale_model")
 
 
@@ -72,6 +73,7 @@ def main() -> int:
                    help="strength for --lora entries that don't give one (default 1.0)")
     g.add_argument("--no-lora", action="store_true", help="remove all LoRAs (config's and workflow's)")
     g.add_argument("--vae", help="VAE name")
+    g.add_argument("--text-encoder", help="text encoder (CLIPLoader)")
     g.add_argument("-W", "--width", type=int)
     g.add_argument("-H", "--height", type=int)
     g.add_argument("--steps", type=int)
@@ -218,6 +220,9 @@ def main() -> int:
 
     def run(wf: dict, stem: str, images: Optional[dict] = None, source_size=None,
             character: Optional[str] = None) -> list:
+        missing = missing_models(wf)
+        if missing:
+            raise ValueError("; ".join(missing))
         t1 = time.perf_counter()
         result = engine.generate(wf, progress=_print_progress(wf), images=images)
         print(file=sys.stderr)

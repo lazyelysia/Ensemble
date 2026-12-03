@@ -86,7 +86,7 @@ def find_comfy_dir(explicit: Optional[str] = None, configured: Optional[str] = N
 class Engine:
     def __init__(self, comfy_dir: Optional[str], verbose: bool = False,
                  fast_disk: bool = False) -> None:
-        self.comfy_dir = os.path.abspath(comfy_dir) if comfy_dir else None
+        self.comfy_dir = os.path.abspath(os.path.expanduser(comfy_dir)) if comfy_dir else None
         self.verbose = verbose
         self.fast_disk = fast_disk
         self._lock = threading.Lock()

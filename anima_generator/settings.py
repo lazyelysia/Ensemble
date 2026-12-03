@@ -13,6 +13,7 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [LORA]             loras (a chain: "name:strength, name:strength" or one per line),
                        or the bot's single lora_name + strength
     [VAE]              vae_name
+    [TEXT_ENCODER]     clip_name (CLIPLoader)
     [TEXT2IMG]         workflow (or the bot's "config"), width, height
     [BASE_SAMPLER_CFG] steps, cfg, sampler, scheduler
     [REF_SAMPLER_CFG]  steps, cfg, sampler, scheduler, denoise (img2img / refine samplers)
@@ -70,6 +71,7 @@ class Settings:
     checkpoint: Optional[str] = None
     loras: Optional[List[Lora]] = None  # None: keep the workflow's LoRAs; []: remove them
     vae: Optional[str] = None
+    text_encoder: Optional[str] = None  # CLIPLoader clip_name
     width: Optional[int] = None
     height: Optional[int] = None
     steps: Optional[int] = None
@@ -118,6 +120,7 @@ _CONFIG_MAP = (
     ("DIFFUSION_MODEL", ("diffusion_model_name",), "diffusion_model", str),
     ("CHECKPOINT", ("checkpoint_name",), "checkpoint", str),
     ("VAE", ("vae_name",), "vae", str),
+    ("TEXT_ENCODER", ("clip_name",), "text_encoder", str),
     ("TEXT2IMG", ("workflow", "config"), "workflow", str),
     ("TEXT2IMG", ("width",), "width", int),
     ("TEXT2IMG", ("height",), "height", int),
@@ -346,13 +349,16 @@ def workflow_defaults(txt2img: str, img2img: str) -> Settings:
             continue
         for nid, node in wf.items():
             ct, inp = node.get("class_type", ""), node.get("inputs", {})
-            lit = lambda k: inp.get(k) if not isinstance(inp.get(k), list) else None  # noqa: E731
+            # A blank value (the shipped workflows carry no model names) counts as unset.
+            lit = lambda k: inp.get(k) if inp.get(k) not in ("", None) and not isinstance(inp.get(k), list) else None  # noqa: E731
             if ct in MODEL_LOADERS:
                 out.setdefault("diffusion_model", lit("unet_name"))
             elif ct in CHECKPOINT_LOADERS:
                 out.setdefault("checkpoint", lit("ckpt_name"))
             elif ct == "VAELoader":
                 out.setdefault("vae", lit("vae_name"))
+            elif ct == "CLIPLoader":
+                out.setdefault("text_encoder", lit("clip_name"))
             elif ct == "UpscaleModelLoader":
                 out.setdefault("upscale_model", lit("model_name"))
             elif ct.startswith("Empty") and "Latent" in ct and role == "base":
@@ -384,6 +390,30 @@ def effective_settings(s: Settings) -> Settings:
     fixed = dict(width=1024, height=1024, steps=20, cfg=1.0, upscale_by=DEFAULT_UPSCALE, denoise=0.4,
                  ref_steps=12, loras=[])
     return d.merged(**{k: v for k, v in fixed.items() if getattr(d, k) is None})
+
+
+# Loader inputs that name a model file -> (what, where to set it), for missing_models.
+_MODEL_INPUTS = {
+    "UNETLoader": ("unet_name", "diffusion model", "[DIFFUSION_MODEL] diffusion_model_name", "-m"),
+    "CheckpointLoaderSimple": ("ckpt_name", "checkpoint", "[CHECKPOINT] checkpoint_name", "--checkpoint"),
+    "CLIPLoader": ("clip_name", "text encoder", "[TEXT_ENCODER] clip_name", "--text-encoder"),
+    "VAELoader": ("vae_name", "VAE", "[VAE] vae_name", "--vae"),
+    "UpscaleModelLoader": ("model_name", "upscale model", "[UPSCALE] upscale_model", "--upscale-model"),
+}
+
+
+def missing_models(workflow: dict) -> List[str]:
+    """One message per loader in ``workflow`` that will run with no model file named. The
+    shipped workflows carry none, so the names come from the config or flags. Loaders that
+    nothing uses (e.g. a bypassed upscale model) are skipped."""
+    used = {v[0] for n in workflow.values() for v in n.get("inputs", {}).values()
+            if isinstance(v, list) and len(v) == 2 and isinstance(v[0], str)}
+    out = []
+    for nid, node in workflow.items():
+        spec = _MODEL_INPUTS.get(node.get("class_type", ""))
+        if spec and nid in used and node.get("inputs", {}).get(spec[0]) == "":
+            out.append(f"no {spec[1]} chosen ({spec[2]} in the config, {spec[3]} on the command line)")
+    return sorted(set(out))
 
 
 def parse_loras(text: str, default_strength: float = 1.0) -> List[Lora]:
@@ -438,7 +468,8 @@ def resolve_names(s: Settings, list_files: Callable[[str], List[str]]) -> Settin
     e.g. ``folder_paths.get_filename_list``."""
     out: Dict[str, Any] = {}
     for field, folder in (("diffusion_model", "diffusion_models"), ("checkpoint", "checkpoints"),
-                          ("vae", "vae"), ("upscale_model", "upscale_models")):
+                          ("vae", "vae"), ("text_encoder", "text_encoders"),
+                          ("upscale_model", "upscale_models")):
         v = getattr(s, field)
         if v:
             out[field] = resolve_name(v, list_files(folder), field.replace("_", " "))
@@ -523,6 +554,8 @@ def populate(workflow: Dict[str, Any], s: Settings, prompt: str,
             put(inputs, "ckpt_name", s.checkpoint)
         elif ct == "VAELoader":
             put(inputs, "vae_name", s.vae)
+        elif ct == "CLIPLoader":
+            put(inputs, "clip_name", s.text_encoder)
         elif ct == "UpscaleModelLoader":
             put(inputs, "model_name", s.upscale_model)
         elif is_sampler(ct) and sampler_role(workflow, nid) == "refine":

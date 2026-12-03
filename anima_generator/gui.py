@@ -59,7 +59,7 @@ from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
-                       effective_settings, load_settings, populate, resolve_names, update_config)
+                       effective_settings, load_settings, missing_models, populate, resolve_names, update_config)
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
@@ -70,9 +70,9 @@ from .workflow import get_loras, load_workflow
 APP_NAME = "anima-generator"
 PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
 # Settings fields the Generate form edits (and saves to the config file).
-FORM_FIELDS = ("diffusion_model", "vae", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
+FORM_FIELDS = ("diffusion_model", "vae", "text_encoder", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
                "upscale_by", "upscale_model", "denoise", "ref_steps")
-NEEDS_LISTS = ("diffusion_model", "vae", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
+NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
 THUMB = 256          # size thumbnails are loaded at (short side; sharp up to the gallery's top zoom)
 HISTORY_LIMIT = 300  # newest images loaded from each folder at startup
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -118,7 +118,7 @@ class _Cancelled(Exception):
 class Worker(QThread):
     """Owns the Engine. Starts ComfyUI, then runs queued jobs until ``stop()``."""
 
-    ready = Signal(dict)            # name lists: models, loras, vaes, upscalers, samplers, schedulers
+    ready = Signal(dict)            # name lists: models, loras, vaes, text_encoders, upscalers, samplers, schedulers
     start_failed = Signal(str)
     state = Signal(bool, int)       # busy, jobs waiting
     job_started = Signal(int)       # job id
@@ -176,7 +176,8 @@ class Worker(QThread):
             e = self.engine
             self.ready.emit({
                 "models": e.list_models("diffusion_models"), "loras": e.list_models("loras"),
-                "vaes": e.list_models("vae"), "upscalers": e.list_models("upscale_models"),
+                "vaes": e.list_models("vae"), "text_encoders": e.list_models("text_encoders"),
+                "upscalers": e.list_models("upscale_models"),
                 "samplers": e.samplers(), "schedulers": e.schedulers(),
             })
             self.status.emit(f"ComfyUI ready · started in {time.perf_counter() - t0:.1f} s")
@@ -228,6 +229,9 @@ class Worker(QThread):
         self._label, self._node = label, ""
         self.status.emit(label)
         self.progress.emit(0, 0)
+        missing = missing_models(wf)
+        if missing:
+            raise WorkflowError("; ".join(missing))
         return self.engine.generate(wf, progress=self._progress_cb(wf), images=images)
 
     def _progress_cb(self, wf: dict) -> Callable[[dict], None]:
@@ -476,6 +480,7 @@ class MainWindow(QMainWindow):
 
     def _form_values(self) -> Dict[str, object]:
         v = {"diffusion_model": self.model.currentData(), "vae": self.vae.currentData(),
+             "text_encoder": self.text_encoder.currentData(),
              "loras": self.loras.chain(), "width": self.width_.value(), "height": self.height_.value(),
              "steps": self.steps.value(), "cfg": self.cfg_spin.value(), "sampler": self.sampler.currentData(),
              "scheduler": self.scheduler.currentData(), "upscale_by": self.upscale_by.value(),
@@ -542,7 +547,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Workflow changed: new jobs use it", 5000)
 
     def _connect_autosave(self) -> None:
-        for w in (self.model, self.vae, self.sampler, self.scheduler, self.upscale_model):
+        for w in (self.model, self.vae, self.text_encoder, self.sampler, self.scheduler, self.upscale_model):
             w.currentIndexChanged.connect(self._form_changed)
         for w in (self.width_, self.height_, self.steps, self.cfg_spin, self.upscale_by, self.denoise,
                   self.ref_steps):
@@ -608,8 +613,8 @@ class MainWindow(QMainWindow):
         self._build_lightbox()
         self.resize(1440, 900)
 
-        for w in (self.generate_btn, self.model, self.vae, self.sampler, self.scheduler, self.upscale_model,
-                  self.loras):
+        for w in (self.generate_btn, self.model, self.vae, self.text_encoder, self.sampler, self.scheduler,
+                  self.upscale_model, self.loras):
             w.setEnabled(False)
         self.cancel_btn.setEnabled(False)
         self._update_image_actions()
@@ -896,8 +901,10 @@ class MainWindow(QMainWindow):
         card = Card("Model")
         self.model = self._combo()
         self.vae = self._combo()
+        self.text_encoder = self._combo()
         card.lay.addWidget(field("Diffusion model", self.model))
         card.lay.addWidget(field("VAE", self.vae))
+        card.lay.addWidget(field("Text encoder", self.text_encoder))
         return card
 
     def _image_card(self) -> Card:
@@ -1468,6 +1475,7 @@ class MainWindow(QMainWindow):
         s, lists = self.cfg, self.lists
         self._fill_combo(self.model, lists["models"], s.diffusion_model)
         self._fill_combo(self.vae, lists["vaes"], s.vae)
+        self._fill_combo(self.text_encoder, lists["text_encoders"], s.text_encoder)
         self._fill_combo(self.sampler, lists["samplers"], s.sampler)
         self._fill_combo(self.scheduler, lists["schedulers"], s.scheduler)
         self._fill_combo(self.upscale_model, lists["upscalers"], s.upscale_model)
@@ -1784,7 +1792,8 @@ class MainWindow(QMainWindow):
         self.ready = True
         self._apply_to_form()  # fills the combos and records what they show, so nothing is written yet
         self.characters_page.set_lora_names(lists["loras"])
-        for w in (self.model, self.vae, self.sampler, self.scheduler, self.upscale_model, self.loras):
+        for w in (self.model, self.vae, self.text_encoder, self.sampler, self.scheduler, self.upscale_model,
+                  self.loras):
             w.setEnabled(True)
         self._on_state(False, 0)
 

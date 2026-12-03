@@ -28,7 +28,7 @@ python = ~/ComfyUI/venv/bin/python
 ./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
 ./run.sh -i output/picture.png                      # upscale + refine an existing image
 ./run.sh -i output/picture.png --upscale-by 1 --denoise 0.3   # refine only, same size
-./run.sh --list loras                               # also: models, checkpoints, vaes, upscalers, samplers, schedulers
+./run.sh --list loras                               # also: models, checkpoints, vaes, text-encoders, upscalers, samplers, schedulers
 ./run.sh "..." --dry-run                            # print the populated workflow JSON, don't load ComfyUI
 ./run.sh "..." --fast-disk                          # read model weights from disk instead of copying them into RAM
 ```
@@ -96,6 +96,9 @@ Each setting is taken from the first of these that sets it: CLI flags, then the 
 workflow JSON. The config file is the first of `--config`, `$ANIMA_CONFIG`, `./config.ini` and
 `~/.config/anima-generator/config.ini` that exists, else the tracked `config.example.ini`. `config.ini` is
 gitignored: the GUI creates it from the example the first time it saves a change.
+The shipped workflows name no model files (their loaders are blank and they have no LoRA node), so the config
+must set the diffusion model, VAE, text encoder and upscale model; the GUI's combos pick the first file found
+until you choose. A loader left blank stops the job with a message naming the config key.
 It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so you can pass that file directly
 (`-c ../ComfyUI-DiscordBot/config.properties`):
 
@@ -105,6 +108,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[DIFFUSION_MODEL]` / `[CHECKPOINT]` | `diffusion_model_name` / `checkpoint_name` | `-m` / `--checkpoint` |
 | `[LORA]` | `loras` (a chain: `name:strength`, separated by commas or newlines), or the bot's `lora_name` + `strength` | `--lora NAME[:STRENGTH]` (repeatable), `--lora-strength` (default for entries without one, 1.0), `--no-lora` |
 | `[VAE]` | `vae_name` | `--vae` |
+| `[TEXT_ENCODER]` | `clip_name` (the `CLIPLoader`'s file, from `models/text_encoders`) | `--text-encoder` |
 | `[TEXT2IMG]` | `workflow` (or the bot's `config`), `width`, `height` | `-w`, `-W`, `-H` |
 | `[BASE_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler` | `--steps`, `--cfg`, `--sampler`, `--scheduler` |
 | `[REF_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler`, `denoise` (refine samplers) | `--ref-steps`, `--ref-cfg`, `--ref-sampler`, `--ref-scheduler`, `--denoise` |
@@ -153,7 +157,7 @@ description = "Night-shift courier"
 tags = ["original", "courier"]
 prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
 negative = "blonde hair"            # added to the negative prompt
-loras = ["nyx-lora:0.8"]        # go first in the LoRA chain
+loras = ["nyx-lora:0.8"]            # go first in the LoRA chain
 cover = "cover.jpg"                 # optional: in the same folder, or an absolute path
 notes = '''
 Works best at 0.7-0.85.'''
@@ -213,7 +217,7 @@ from anima_generator.engine import Engine
 from anima_generator.settings import load_settings, populate, resolve_names
 from anima_generator.workflow import load_workflow
 
-engine = Engine()          # keep one alive: models stay loaded between generations
+engine = Engine("~/ComfyUI")   # keep one alive: models stay loaded between generations
 engine.start()
 settings = resolve_names(load_settings().merged(steps=8, loras=[("my-lora", 0.6), ("other-lora", 0.4)]),
                          engine.list_models)
@@ -253,4 +257,4 @@ upscaled = engine.generate(wf2, images={"base.png": img}).images[0]
 ## Timings (8 GB VRAM GPU)
 
 - txt2img 1024x1328, 8 steps: first generation ~20 s (includes model load), next ones ~6 s, identical repeat ~0 s.
-- img2img 896x1152 → 1120x1440 (4x upscale model, 4 refine steps): ~13 s warm, most of it the 4x upscale model.
+- img2img 896x1152 → 1120x1440 (a 4x upscale model, 4 refine steps): ~13 s warm, most of it the upscale model.

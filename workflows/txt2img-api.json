@@ -24,7 +24,7 @@
       "scheduler": "simple",
       "denoise": 1,
       "model": [
-        "658",
+        "659",
         0
       ],
       "positive": [
@@ -74,7 +74,7 @@
   },
   "644": {
     "inputs": {
-      "vae_name": "vae.safetensors"
+      "vae_name": ""
     },
     "class_type": "VAELoader",
     "_meta": {
@@ -83,7 +83,7 @@
   },
   "652": {
     "inputs": {
-      "clip_name": "text-encoder.safetensors",
+      "clip_name": "",
       "type": "stable_diffusion",
       "device": "default"
     },
@@ -127,23 +127,9 @@
       "title": "CLIP Text Encode (Prompt)"
     }
   },
-  "658": {
-    "inputs": {
-      "lora_name": "my-lora.safetensors",
-      "strength_model": 0,
-      "model": [
-        "659",
-        0
-      ]
-    },
-    "class_type": "LoraLoaderModelOnly",
-    "_meta": {
-      "title": "Load LoRA"
-    }
-  },
   "659": {
     "inputs": {
-      "unet_name": "my-model.safetensors",
+      "unet_name": "",
       "weight_dtype": "default"
     },
     "class_type": "UNETLoader",
