@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-DEFAULT_COMFY_DIR = os.environ.get("ANIMA_COMFY_DIR", "~/ComfyUI")
+COMFY_DIR_ENV = "ANIMA_COMFY_DIR"
 
 # Output node classes in a workflow that get swapped for the in-memory capture node.
 _SAVE_NODE_TYPES = ("SaveImage", "PreviewImage")
@@ -76,10 +76,17 @@ class _HeadlessServer:
         pass
 
 
+def find_comfy_dir(explicit: Optional[str] = None, configured: Optional[str] = None) -> Optional[str]:
+    """The ComfyUI checkout to use: ``--comfy-dir``, else $ANIMA_COMFY_DIR, else the config's
+    ``[ENGINE] comfy_dir``. None when none is set; ``Engine.start`` then explains."""
+    d = explicit or os.environ.get(COMFY_DIR_ENV) or configured
+    return os.path.expanduser(d) if d else None
+
+
 class Engine:
-    def __init__(self, comfy_dir: str = DEFAULT_COMFY_DIR, verbose: bool = False,
+    def __init__(self, comfy_dir: Optional[str], verbose: bool = False,
                  fast_disk: bool = False) -> None:
-        self.comfy_dir = os.path.abspath(comfy_dir)
+        self.comfy_dir = os.path.abspath(comfy_dir) if comfy_dir else None
         self.verbose = verbose
         self.fast_disk = fast_disk
         self._lock = threading.Lock()
@@ -93,8 +100,13 @@ class Engine:
         """Import and initialise ComfyUI. Safe to call more than once."""
         if self._started:
             return
+        if self.comfy_dir is None:
+            raise FileNotFoundError(
+                "No ComfyUI folder set. Set comfy_dir in the [ENGINE] section of config.ini "
+                f"(or pass --comfy-dir, or set ${COMFY_DIR_ENV}).")
         if not os.path.isfile(os.path.join(self.comfy_dir, "execution.py")):
-            raise FileNotFoundError(f"Not a ComfyUI checkout: {self.comfy_dir}")
+            raise FileNotFoundError(f"Not a ComfyUI checkout: {self.comfy_dir} "
+                                    "(check [ENGINE] comfy_dir in config.ini)")
         if self.comfy_dir not in sys.path:
             sys.path.insert(0, self.comfy_dir)
 

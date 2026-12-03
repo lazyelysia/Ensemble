@@ -19,7 +19,7 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [UPSCALE]          workflow, scale, upscale_model (img2img / upscale)
     [OUTPUT]           dir (where images are saved)
     [CHARACTERS]       dir (character files, see ``characters``)
-    [ENGINE]           fast_disk
+    [ENGINE]           comfy_dir, python, fast_disk
 
 The bot's ``[UPSCALE] config`` key is ignored: it points at a workflow that needs the
 impact-pack custom nodes. ``populate`` is the port of the bot's ``populate_nodes``.
@@ -89,6 +89,8 @@ class Settings:
     output_dir: Optional[str] = None
     characters_dir: Optional[str] = None
     fast_disk: Optional[bool] = None
+    comfy_dir: Optional[str] = None  # ComfyUI checkout imported by the engine
+    python: Optional[str] = None     # interpreter the launchers run (ComfyUI's venv)
     source: Optional[str] = None  # config file these came from, for messages
 
     def merged(self, **overrides: Any) -> "Settings":
@@ -133,10 +135,12 @@ _CONFIG_MAP = (
     ("UPSCALE", ("upscale_model",), "upscale_model", str),
     ("OUTPUT", ("dir",), "output_dir", str),
     ("CHARACTERS", ("dir",), "characters_dir", str),
+    ("ENGINE", ("comfy_dir",), "comfy_dir", str),
+    ("ENGINE", ("python",), "python", str),
     ("ENGINE", ("fast_disk",), "fast_disk", _bool),
 )
 # Fields that hold a path, relative to the config file's folder.
-PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir")
+PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir", "comfy_dir")
 NO_LORAS = "none"  # [LORA] loras = none: remove every LoRA, the workflow's too
 
 # Placeholder values shipped in the bot's example config; treat as unset.
@@ -201,7 +205,7 @@ def load_settings(path: Optional[str] = None) -> Settings:
         wf = values.get(key)
         if wf and not Path(wf).is_absolute() and (p.parent / wf).is_file():
             values[key] = str(p.parent / wf)
-    for key in ("output_dir", "characters_dir"):
+    for key in ("output_dir", "characters_dir", "comfy_dir", "python"):
         d = values.get(key)
         if d:
             d = Path(d).expanduser()

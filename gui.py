@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Anima Generator GUI. Run with ./run-gui.sh (uses ComfyUI's venv).
+"""Anima Generator GUI. Run with ./run-gui.sh (uses ComfyUI's venv, see launch.py).
 
 PySide6 is loaded from ./deps, kept out of ComfyUI's venv:
-    ~/ComfyUI/venv/bin/python -m pip install --target deps PySide6-Essentials
+    <ComfyUI's venv>/bin/python -m pip install --target deps PySide6-Essentials
 """
 
 import sys

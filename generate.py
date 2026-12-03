@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional
 
 from anima_generator import characters
-from anima_generator.engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
+from anima_generator.engine import Engine, WorkflowError, find_comfy_dir
 from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
 from anima_generator.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
@@ -101,7 +101,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true",
                     help="print the populated workflow JSON and exit, without loading ComfyUI "
                          "(names are not resolved)")
-    ap.add_argument("--comfy-dir", default=DEFAULT_COMFY_DIR)
+    ap.add_argument("--comfy-dir", default=None,
+                    help="ComfyUI checkout (default: $ANIMA_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
     ap.add_argument("--fast-disk", action="store_true",
                     help="keep model weights backed by the model files instead of copying them "
                          "into RAM: much less RAM, may be slower on slow disks")
@@ -185,8 +186,13 @@ def main() -> int:
         return 0
 
     t0 = time.perf_counter()
-    engine = Engine(a.comfy_dir, verbose=a.verbose, fast_disk=a.fast_disk or bool(settings.fast_disk))
-    engine.start()
+    engine = Engine(find_comfy_dir(a.comfy_dir, settings.comfy_dir), verbose=a.verbose,
+                    fast_disk=a.fast_disk or bool(settings.fast_disk))
+    try:
+        engine.start()
+    except FileNotFoundError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
     logging.info("ComfyUI initialised in %.1fs", time.perf_counter() - t0)
 
     if a.list:

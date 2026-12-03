@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 
 from . import characters, theme
 from .characters import Character
-from .engine import DEFAULT_COMFY_DIR, Engine, WorkflowError
+from .engine import Engine, WorkflowError, find_comfy_dir
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
@@ -129,7 +129,7 @@ class Worker(QThread):
     error = Signal(str, str)        # message, details
     job_finished = Signal(str)
 
-    def __init__(self, comfy_dir: str, verbose: bool = False, fast_disk: bool = False) -> None:
+    def __init__(self, comfy_dir: Optional[str], verbose: bool = False, fast_disk: bool = False) -> None:
         super().__init__()
         self.engine = Engine(comfy_dir, verbose=verbose, fast_disk=fast_disk)
         self._queue: "queue.Queue" = queue.Queue()
@@ -350,7 +350,7 @@ class _Resizing(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, config: Optional[str], comfy_dir: str, verbose: bool,
+    def __init__(self, config: Optional[str], comfy_dir: Optional[str], verbose: bool,
                  fast_disk: bool = False) -> None:
         super().__init__()
         self.setWindowTitle("Anima Generator")
@@ -403,7 +403,8 @@ class MainWindow(QMainWindow):
         self.characters_page.set_folder(characters.characters_dir(self.raw))
         self._set_character(self.qs.value("character", "") or None, quiet=True)
 
-        self.worker = Worker(comfy_dir, verbose, fast_disk or bool(self.raw.fast_disk))
+        self.worker = Worker(find_comfy_dir(comfy_dir, self.raw.comfy_dir), verbose,
+                             fast_disk or bool(self.raw.fast_disk))
         w = self.worker
         w.ready.connect(self._on_ready)
         w.start_failed.connect(self._on_start_failed)
@@ -2325,7 +2326,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Anima Generator GUI")
     ap.add_argument("-c", "--config", default=None,
                     help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
-    ap.add_argument("--comfy-dir", default=DEFAULT_COMFY_DIR)
+    ap.add_argument("--comfy-dir", default=None,
+                    help="ComfyUI checkout (default: $ANIMA_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
     ap.add_argument("--fast-disk", action="store_true",
                     help="keep model weights backed by the model files instead of copying them "
                          "into RAM: much less RAM, may be slower on slow disks")

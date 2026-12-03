@@ -1,5 +1,4 @@
 #!/bin/bash
-# Run the anima-generator GUI with ComfyUI's existing venv.
+# Run the anima-generator GUI with ComfyUI's Python: [ENGINE] python in config.ini, or $ANIMA_PYTHON (see launch.py).
 HERE="$(dirname "$(readlink -f "$0")")"
-PY="${ANIMA_PYTHON:-~/ComfyUI/venv/bin/python}"
-exec "$PY" "$HERE/gui.py" "$@"
+exec python3 "$HERE/launch.py" gui.py "$@"

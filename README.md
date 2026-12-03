@@ -1,9 +1,18 @@
 # anima-generator
 
 Runs ComfyUI API-format workflows **in-process**: no ComfyUI server, HTTP or websocket.
-ComfyUI is imported as a library from an existing checkout (`~/ComfyUI`,
-override with `ANIMA_COMFY_DIR`) and uses its venv (`~/ComfyUI/venv`,
-override with `ANIMA_PYTHON`).
+ComfyUI is imported as a library from an existing checkout and runs with that checkout's venv.
+Set both in `config.ini` (copy `config.example.ini`):
+
+```ini
+[ENGINE]
+comfy_dir = ~/ComfyUI
+# empty: venv/ or .venv/ inside comfy_dir
+python = ~/ComfyUI/venv/bin/python
+```
+
+`--comfy-dir` / `ANIMA_COMFY_DIR` and `ANIMA_PYTHON` override them. `run.sh` and `run-gui.sh` start
+`launch.py` with the system `python3`, which picks the interpreter and runs the app with it.
 
 ## Usage
 
@@ -38,7 +47,7 @@ the files from disk, so it is slower on slow disks.
 PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once:
 
 ```sh
-~/ComfyUI/venv/bin/python -m pip install --target deps PySide6-Essentials
+~/ComfyUI/venv/bin/python -m pip install --target deps PySide6-Essentials   # your [ENGINE] python
 ```
 
 - Layout: an icon rail on the left switches between **Generate** (Ctrl+1: settings, viewer with a filmstrip of
@@ -102,7 +111,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
 | `[OUTPUT]` | `dir` (default `./output`) | `-o` |
 | `[CHARACTERS]` | `dir` (default `characters/` next to the config file) | `-C` / `--character` |
-| `[ENGINE]` | `fast_disk` (`true` / `false`) | `--fast-disk` |
+| `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ANIMA_PYTHON`, `--fast-disk` |
 
 Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
 too (empty keeps the workflow's). The GUI writes this file (`settings.update_config`): it rewrites the keys that
