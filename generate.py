@@ -7,6 +7,7 @@
     ./generate.py -i output/picture.png           # upscale + refine an existing image
     ./generate.py "rooftop at dawn" -C nyx        # with a character's base prompt and LoRAs
     ./generate.py "rooftop at dawn" -C nyx --outfit casual   # ... wearing one of its outfits
+    ./generate.py "rooftop at dawn" -C nyx -C vex --outfit casual   # two characters (nyx in casual)
     ./generate.py --list trash                    # the GUI's Recently deleted images and their size
     ./generate.py --empty-trash --older-than 30   # delete images trashed over 30 days ago for good
 
@@ -59,15 +60,20 @@ def main() -> int:
     ap.add_argument("-c", "--config", default=None,
                     help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
     ap.add_argument("-o", "--out", default=None, help="output directory (default: the character's output folder "
-                                                      "for images made with one, else the config's [OUTPUT] dir, "
+                                                      "for images made with one, the characters folder's "
+                                                      "_groups/output for two, else the config's [OUTPUT] dir, "
                                                       "else ./output)")
-    ap.add_argument("-C", "--character", metavar="NAME",
+    ap.add_argument("-C", "--character", metavar="NAME", action="append",
                     help="generate with a character (see --list characters): its base prompt goes before "
-                         "the prompt, its negative is added and its LoRAs go first in the chain")
-    ap.add_argument("--outfit", metavar="NAME",
+                         "the prompt, its negative is added and its LoRAs go first in the chain. Give it "
+                         f"twice for two characters in one image (at most {characters.MAX_SLOTS}): a count tag "
+                         "such as 2girls goes first, then each character's prompt, and their LoRAs are "
+                         "scaled by [CHARACTERS] group_lora_scale")
+    ap.add_argument("--outfit", metavar="NAME", action="append",
                     help="with -C: the outfit to wear (see --list characters); its prompt goes after the "
                          "character's, its negative and LoRAs are added too. Default: the character's "
-                         "default outfit; 'none' for the base prompt alone")
+                         "default outfit; 'none' for the base prompt alone. With two -C, give it once per "
+                         "character in the same order (missing ones: the default outfit)")
     ap.add_argument("--count", type=int, default=1, help="generate N images with consecutive seeds")
 
     g = ap.add_argument_group("generation settings (override the config file)")
@@ -143,6 +149,10 @@ def main() -> int:
         ap.error("a prompt is required (or an input image with -i, or a character with -C)")
     if a.outfit is not None and not a.character:
         ap.error("--outfit needs a character (-C)")
+    if a.character and len(a.character) > characters.MAX_SLOTS:
+        ap.error(f"at most {characters.MAX_SLOTS} characters (-C) in one image")
+    if a.outfit and len(a.outfit) > len(a.character):
+        ap.error("more --outfit than -C: give one --outfit per character, in the same order")
     if a.character and a.img2img and a.prompt is None:
         ap.error("-C with -i needs a prompt (the scene); without one the image's own prompt is used")
     if a.img2img and a.upscale:
@@ -190,20 +200,24 @@ def main() -> int:
         for e in errors:
             print(f"warning: {e}", file=sys.stderr)
         return 0
-    char = outfit = None
-    if a.character:
+    slots = []  # (character, outfit) per -C
+    for i, name in enumerate(a.character or []):
         try:
-            char = characters.find(a.character, characters.characters_dir(settings))
+            char = characters.find(name, characters.characters_dir(settings))
+            outfit = characters.find_outfit(char, a.outfit[i]) if i < len(a.outfit or []) else char.default()
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
-        try:
-            outfit = characters.find_outfit(char, a.outfit) if a.outfit is not None else char.default()
-        except ValueError as e:
-            print(f"error: {e}", file=sys.stderr)
-            return 1
+        if any(c.id == char.id for c, _ in slots):
+            ap.error(f"{char.name} is given twice (-C)")
+        slots.append((char, outfit))
         logging.info("character: %s (%s)%s", char.name, char.id, f", outfit {outfit.name} ({outfit.id})"
                      if outfit else ", no outfit" if char.outfits else "")
+    lora_scale = characters.group_lora_scale(settings)
+
+    def compose(s: Settings, prompt: str, negative: Optional[str], wf: dict):
+        return characters.compose_group(s, slots, prompt, negative, get_loras(wf), lora_scale)
+
     prompt = a.prompt or ""
 
     try:
@@ -223,14 +237,13 @@ def main() -> int:
             if prompt is None:
                 ap.error(f"{src.path}: no prompt given and none stored in the image")
             wf = load_workflow(i2i_wf)
-            s, prompt, negative = characters.compose(_inherit(settings, src, a), char, prompt, negative,
-                                                     get_loras(wf), outfit)
+            s, prompt, negative = compose(_inherit(settings, src, a), prompt, negative, wf)
             out = populate(wf, s, prompt, negative, seed,
                            image_name=src.path.name, image_size=src.image.size, use_template=use_template)
         else:
             seed = a.seed if a.seed is not None else random_seed
             base = load_workflow(txt_wf)
-            s, p, n = characters.compose(settings, char, prompt, a.negative, get_loras(base), outfit)
+            s, p, n = compose(settings, prompt, a.negative, base)
             out = populate(base, s, p, n, seed)
             if a.upscale:
                 size = latent_size(out)
@@ -264,9 +277,15 @@ def main() -> int:
     default_out = Path(a.out or settings.output_dir or "output")
     chars_dir = characters.characters_dir(settings)
 
-    def out_dir(cid: Optional[str]) -> Path:
-        """-o if given, else the character's output folder, else the default."""
-        return default_out if a.out else characters.output_dir(chars_dir, cid) or default_out
+    def out_dir(text: Optional[dict]) -> Path:
+        """-o if given, else the group folder for a group image (``text`` = its chunks), else the
+        character's output folder, else the default."""
+        text = text or {}
+        if a.out:
+            return default_out
+        if text.get(characters.GROUP_KEY):
+            return characters.group_output_dir(chars_dir)
+        return characters.output_dir(chars_dir, text.get(characters.PNG_KEY)) or default_out
 
     i2i_base = load_workflow(i2i_wf) if sources or a.upscale else None
 
@@ -279,8 +298,7 @@ def main() -> int:
         result = engine.generate(wf, progress=_print_progress(wf), images=images)
         print(file=sys.stderr)
         logging.info("generated %d image(s) in %.1fs", len(result.images), time.perf_counter() - t1)
-        cid = (text or {}).get(characters.PNG_KEY)
-        saved = save_images(result.images, result.workflow, out_dir(cid), stem, source_size, text)
+        saved = save_images(result.images, result.workflow, out_dir(text), stem, source_size, text)
         for path in saved:
             print(path)
         return list(zip(saved, result.images))
@@ -300,9 +318,9 @@ def main() -> int:
                           file=sys.stderr)
                     return 1
                 s = _inherit(settings, src, a, engine.list_models)
-                s, prompt, negative = characters.compose(s, char, prompt, negative, get_loras(i2i_base), outfit)
+                s, prompt, negative = compose(s, prompt, negative, i2i_base)
                 s = resolve_names(s, engine.list_models)
-                text = characters.png_text(char, outfit) if char else src.text()
+                text = characters.group_png_text(slots) if slots else src.text()
                 logging.info("img2img %s (%dx%d), seed %d, model %s, LoRAs %s", src.path, *src.image.size,
                              seed, s.diffusion_model or s.checkpoint or "(workflow's)",
                              ", ".join(f"{n}:{w:g}" for n, w in s.loras) if s.loras is not None else "(workflow's)")
@@ -312,9 +330,9 @@ def main() -> int:
         else:
             seed = a.seed if a.seed is not None else random_seed
             base = load_workflow(txt_wf)
-            s, p, n = characters.compose(settings, char, prompt, a.negative, get_loras(base), outfit)
+            s, p, n = compose(settings, prompt, a.negative, base)
             s = resolve_names(s, engine.list_models)
-            text = characters.png_text(char, outfit)
+            text = characters.group_png_text(slots)
             for i in range(a.count):
                 wf = populate(copy_workflow(base), s, p, n, seed + i)
                 for path, img in run(wf, f"{stamp()}_{seed + i}", text=text):

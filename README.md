@@ -27,6 +27,7 @@ python = ~/ComfyUI/venv/bin/python
 ./run.sh --list lora-packs
 ./run.sh "rooftop at dawn" -C nyx                   # with a character: its base prompt, negative and LoRAs
 ./run.sh "rooftop at dawn" -C nyx --outfit casual   # ... in one of its outfits (--outfit none: no outfit)
+./run.sh "rooftop at dawn" -C nyx -C vex            # two characters in one image
 ./run.sh --list characters
 ./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
 ./run.sh -i output/picture.png                      # upscale + refine an existing image
@@ -133,7 +134,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[REF_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler`, `denoise` (refine samplers) | `--ref-steps`, `--ref-cfg`, `--ref-sampler`, `--ref-scheduler`, `--denoise` |
 | `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
 | `[OUTPUT]` | `dir` (default `./output`) | `-o` |
-| `[CHARACTERS]` | `dir` (default `characters/` next to the config file) | `-C` / `--character` |
+| `[CHARACTERS]` | `dir` (default `characters/` next to the config file), `group_lora_scale` (default 0.8) | `-C` / `--character` |
 | `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ANIMA_PYTHON`, `--fast-disk` |
 
 Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
@@ -205,6 +206,24 @@ character's `default_outfit` is worn, and `--outfit none` wears none. `--list ch
 outfits under it (`*` marks the default). With `-i`, `-C` needs a prompt. Images made with a character carry its id
 in a `character` PNG text chunk and the outfit's id in an `outfit` chunk, which `-i` refines keep; both are saved
 to the character's `output` folder unless `-o` is given.
+
+### Two characters in one image
+
+Give `-C` twice (`-C nyx -C vex`, at most two; `characters.compose_group`). `--outfit` can be given once per
+character, in the same order; a character without one wears its default outfit. The prompt becomes
+`<count>, <first character>, <second character>, <prompt>, <pos template>`, where each character part is its
+prompt and its outfit's, and `<count>` is summed from each character prompt's leading count tag, which is taken
+out of the character part (`1girl` + `1girl` gives `2girls`, `1girl` + `1boy` gives `1girl, 1boy`); `solo` is
+dropped. Both characters' negatives are added, except tags the other character's prompt asks for (one's
+`blonde hair` negative is left out when the other is blonde). Each character's LoRAs go in front of the chain
+in order (a LoRA both have keeps the first one's strength); when both characters bring LoRAs, theirs are
+multiplied by `[CHARACTERS] group_lora_scale` (default 0.8, `1` turns it off), since two character LoRAs
+stacked tend to overcook and blend. The form's or config's own LoRAs are never scaled.
+
+Group images are saved once, in `_groups/output/` in the characters folder (unless `-o` is given), and carry
+`characters` and `outfits` PNG text chunks (ids in order, `none` for no outfit) instead of `character` /
+`outfit`. `-i` refines keep them and stay in `_groups`. With a single prompt, details can still bleed between
+the two characters (eye colours, clothing); putting what tells them apart in the scene prompt helps.
 
 ## LoRA packs
 
