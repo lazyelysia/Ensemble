@@ -213,10 +213,10 @@ def main() -> int:
         slots.append((char, outfit))
         logging.info("character: %s (%s)%s", char.name, char.id, f", outfit {outfit.name} ({outfit.id})"
                      if outfit else ", no outfit" if char.outfits else "")
-    lora_scale = characters.group_lora_scale(settings)
+    lora_scale, layout = characters.group_lora_scale(settings), characters.group_layout(settings)
 
     def compose(s: Settings, prompt: str, negative: Optional[str], wf: dict):
-        return characters.compose_group(s, slots, prompt, negative, get_loras(wf), lora_scale)
+        return characters.compose_group(s, slots, prompt, negative, get_loras(wf), lora_scale, layout)
 
     prompt = a.prompt or ""
 

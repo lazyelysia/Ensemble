@@ -273,7 +273,8 @@ class Worker(QThread):
     def _run_generate(self, job: GenerateJob) -> int:
         base = load_workflow(job.settings.workflow or DEFAULT_TXT2IMG_WORKFLOW)
         s, prompt, negative = characters.compose_group(job.settings, job.slots, job.prompt, job.negative,
-                                                       get_loras(base), characters.group_lora_scale(job.settings))
+                                                       get_loras(base), characters.group_lora_scale(job.settings),
+                                                       characters.group_layout(job.settings))
         s = resolve_names(s, self.engine.list_models)
         i2i = load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW) if job.upscale else None
         text = characters.group_png_text(job.slots)
@@ -1675,12 +1676,14 @@ class MainWindow(QMainWindow):
             tag = characters.group_count_tag(slots)
             if tag:
                 bits.append(f"Starts with {tag}")
+            if characters.group_layout(self.raw) == "sides":
+                bits.append(f"{slots[0][0].name} on the left, {slots[1][0].name} on the right")
             scale = characters.group_lora_scale(self.raw)
             if scale != 1 and sum(1 for c, o in slots if c.loras or (o and o.loras)) > 1:
                 bits.append(f"both characters' LoRAs ×{scale:g}")
             bits.append(f"saved to {characters.GROUP_DIR}/")
             self.group_hint.setText(" · ".join(bits))
-            self.group_hint.setToolTip(characters.group_prefix(slots))
+            self.group_hint.setToolTip(characters.group_prefix(slots, characters.group_layout(self.raw)))
         self.group_hint.setVisible(b is not None)
         if a is None:
             self.prompt_title.setText("PROMPT")

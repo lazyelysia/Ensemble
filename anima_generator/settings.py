@@ -21,7 +21,7 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [REF_SAMPLER_CFG]  steps, cfg, sampler, scheduler, denoise (img2img / refine samplers)
     [UPSCALE]          workflow, scale, upscale_model (img2img / upscale)
     [OUTPUT]           dir (where images are saved)
-    [CHARACTERS]       dir (character files, see ``characters``), group_lora_scale (two characters' LoRAs)
+    [CHARACTERS]       dir (character files, see ``characters``), group_lora_scale, group_layout (two characters)
     [ENGINE]           comfy_dir, python, fast_disk
 
 The bot's ``[UPSCALE] config`` key is ignored: it points at a workflow that needs the
@@ -98,6 +98,7 @@ class Settings:
     output_dir: Optional[str] = None
     characters_dir: Optional[str] = None
     group_lora_scale: Optional[float] = None  # characters' LoRAs in a group image; None -> characters.GROUP_LORA_SCALE
+    group_layout: Optional[str] = None  # "sides" (default) or "plain": how a group prompt places the characters
     lora_packs_dir: Optional[str] = None
     fast_disk: Optional[bool] = None
     comfy_dir: Optional[str] = None  # ComfyUI checkout imported by the engine
@@ -148,6 +149,7 @@ _CONFIG_MAP = (
     ("OUTPUT", ("dir",), "output_dir", str),
     ("CHARACTERS", ("dir",), "characters_dir", str),
     ("CHARACTERS", ("group_lora_scale",), "group_lora_scale", float),
+    ("CHARACTERS", ("group_layout",), "group_layout", str),
     ("LORA", ("packs_dir",), "lora_packs_dir", str),
     ("ENGINE", ("comfy_dir",), "comfy_dir", str),
     ("ENGINE", ("python",), "python", str),

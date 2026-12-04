@@ -141,7 +141,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[REF_SAMPLER_CFG]` | `steps`, `cfg`, `sampler`, `scheduler`, `denoise` (refine samplers) | `--ref-steps`, `--ref-cfg`, `--ref-sampler`, `--ref-scheduler`, `--denoise` |
 | `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
 | `[OUTPUT]` | `dir` (default `./output`) | `-o` |
-| `[CHARACTERS]` | `dir` (default `characters/` next to the config file), `group_lora_scale` (default 0.8) | `-C` / `--character` |
+| `[CHARACTERS]` | `dir` (default `characters/` next to the config file), `group_lora_scale` (default 0.8), `group_layout` (`sides` or `plain`) | `-C` / `--character` |
 | `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ANIMA_PYTHON`, `--fast-disk` |
 
 Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
@@ -218,10 +218,13 @@ to the character's `output` folder unless `-o` is given.
 
 Give `-C` twice (`-C nyx -C vex`, at most two; `characters.compose_group`). `--outfit` can be given once per
 character, in the same order; a character without one wears its default outfit. The prompt becomes
-`<count>, <first character>, <second character>, <prompt>, <pos template>`, where each character part is its
-prompt and its outfit's, and `<count>` is summed from each character prompt's leading count tag, which is taken
-out of the character part (`1girl` + `1girl` gives `2girls`, `1girl` + `1boy` gives `1girl, 1boy`); `solo` is
-dropped. Both characters' negatives are added, except tags the other character's prompt asks for (one's
+`<count>, on the left: <first character>; on the right: <second character>; <prompt>, <pos template>`, where
+each character part is its prompt and its outfit's, and `<count>` is summed from each character prompt's leading
+count tag, which is taken out of the character part (`1girl` + `1girl` gives `2girls`, `1girl` + `1boy` gives
+`1girl, 1boy`); `solo` is dropped. Placing the two that way keeps their hair, eyes and clothes apart far better
+than listing them: in a fixed-seed test, plain listing gave both characters both outfits every time, the left/
+right wording kept them apart every time. `[CHARACTERS] group_layout = plain` lists them instead
+(`<count>, <first>, <second>, <prompt>`). Both characters' negatives are added, except tags the other character's prompt asks for (one's
 `blonde hair` negative is left out when the other is blonde). Each character's LoRAs go in front of the chain
 in order (a LoRA both have keeps the first one's strength); when both characters bring LoRAs, theirs are
 multiplied by `[CHARACTERS] group_lora_scale` (default 0.8, `1` turns it off), since two character LoRAs
@@ -229,8 +232,8 @@ stacked tend to overcook and blend. The form's or config's own LoRAs are never s
 
 Group images are saved once, in `_groups/output/` in the characters folder (unless `-o` is given), and carry
 `characters` and `outfits` PNG text chunks (ids in order, `none` for no outfit) instead of `character` /
-`outfit`. `-i` refines keep them and stay in `_groups`. With a single prompt, details can still bleed between
-the two characters (eye colours, clothing); putting what tells them apart in the scene prompt helps.
+`outfit`. `-i` refines keep them and stay in `_groups`. Load settings recognises either layout. With one
+prompt for both, details can still bleed between the two characters now and then.
 
 ## LoRA packs
 

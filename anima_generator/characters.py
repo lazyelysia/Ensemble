@@ -44,9 +44,11 @@ LoRAs go first in the LoRA chain.
 
 Two characters in one image (``compose_group``, at most ``MAX_SLOTS``): each slot is a
 character and the outfit it wears. The prompt is a count tag, then each character's clause
-(its prompt and its outfit's), then the scene. The count tag is summed from each clause's
-leading count tag, which is removed from the clause (``1girl`` + ``1boy`` gives ``1girl, 1boy``,
-``1girl`` + ``1girl`` gives ``2girls``); ``solo`` is dropped. Both characters' negatives are
+(its prompt and its outfit's), then the scene: ``2girls, on the left: <A>; on the right: <B>;
+<scene>`` (layout ``sides``, the default: Anima's text encoder keeps the two apart much better
+that way) or ``2girls, <A>, <B>, <scene>`` (layout ``plain``). The count tag is summed from
+each clause's leading count tag, which is removed from the clause (``1girl`` + ``1boy`` gives
+``1girl, 1boy``, ``1girl`` + ``1girl`` gives ``2girls``); ``solo`` is dropped. Both characters' negatives are
 added, except tags the other character's clause asks for. Each character's LoRAs go first, in
 slot order, scaled by ``lora_scale`` when both characters bring some. Group images record
 the ids in slot order (PNG text chunks ``characters`` and ``outfits``, ``none`` for no outfit)
@@ -81,6 +83,8 @@ GROUP_OUTFITS_KEY = "outfits"  # ... and the outfit ids by position (NO_OUTFIT f
 GROUP_DIR = "_groups"     # in the characters folder: group images go in its output/ (no slug starts with "_")
 MAX_SLOTS = 2             # characters in one image
 GROUP_LORA_SCALE = 0.8    # default scale of the characters' LoRAs when both bring some
+GROUP_LAYOUT = "sides"    # "sides": "on the left: <A>; on the right: <B>"; "plain": "<A>, <B>"
+SIDES = ("on the left", "on the right")  # slot positions in the "sides" layout
 
 
 @dataclass
@@ -561,10 +565,25 @@ def group_count_tag(slots: List[Slot]) -> str:
     return _split_slots(slots)[0]
 
 
-def group_prefix(slots: List[Slot]) -> str:
-    """What ``compose_group`` puts before the scene: the count tag, then each clause."""
+def group_prefix(slots: List[Slot], layout: str = GROUP_LAYOUT) -> str:
+    """What ``compose_group`` puts before the scene: the count tag, then each clause (in
+    ``layout``)."""
     tag, clauses = _split_slots(slots)
-    return join_tags(tag, *clauses)
+    if layout == "plain":
+        return join_tags(tag, *clauses)
+    return join_tags(tag, "; ".join(f"{SIDES[i]}: {c}" for i, c in enumerate(clauses) if c))
+
+
+def group_layout(s: Settings) -> str:
+    """``[CHARACTERS] group_layout``: ``plain`` (or ``tags``), else ``sides``."""
+    return "plain" if (s.group_layout or "").strip().lower() in ("plain", "tags") else "sides"
+
+
+def _join_scene(prefix: str, scene: str, layout: str) -> str:
+    scene = join_tags(scene)
+    if layout == "plain" or not (prefix and scene):
+        return join_tags(prefix, scene)
+    return f"{prefix}; {scene}"
 
 
 def group_negative(slots: List[Slot]) -> str:
@@ -604,14 +623,14 @@ def _check_slots(slots: List[Slot]) -> None:
 
 
 def compose_group(s: Settings, slots: List[Slot], prompt: str, negative: Optional[str],
-                  workflow_loras: Optional[List[Lora]] = None,
-                  lora_scale: float = GROUP_LORA_SCALE) -> Tuple[Settings, str, Optional[str]]:
+                  workflow_loras: Optional[List[Lora]] = None, lora_scale: float = GROUP_LORA_SCALE,
+                  layout: str = GROUP_LAYOUT) -> Tuple[Settings, str, Optional[str]]:
     """``compose`` for up to ``MAX_SLOTS`` characters (one slot: exactly ``compose``)."""
     _check_slots(slots)
     if len(slots) < 2:
         char, outfit = slots[0] if slots else (None, None)
         return compose(s, char, prompt, negative, workflow_loras, outfit)
-    prompt = join_tags(group_prefix(slots), prompt)
+    prompt = _join_scene(group_prefix(slots, layout), prompt, layout)
     extra = group_negative(slots)
     if extra:
         negative = join_tags(negative if negative is not None else s.neg_template, extra)
@@ -629,16 +648,20 @@ def _without_outfits(slots: List[Slot]) -> List[Slot]:
 
 def strip_group(prompt: str, loras: Optional[List[Lora]],
                 slots: List[Slot]) -> Tuple[str, Optional[List[Lora]]]:
-    """Undo ``compose_group``: (scene prompt, other LoRAs). Like ``strip_character`` it
-    relies on the current prompts; if an outfit's was edited, it tries the prefix without
-    outfits. With an edited character prompt, the prefix stays in the scene."""
+    """Undo ``compose_group`` (either layout): (scene prompt, other LoRAs). Like
+    ``strip_character`` it relies on the current prompts; if an outfit's was edited, it
+    strips each base prompt (``_strip_bases``). With an edited character prompt, the prefix
+    stays in the scene."""
     if len(slots) < 2:
         return strip_character(prompt, loras, *slots[0]) if slots else (prompt, loras)
-    prefix = group_prefix(slots)
-    if prefix and prompt.startswith(prefix):
-        prompt = _after(prompt, len(prefix))
+    for layout in ("sides", "plain"):
+        prefix = group_prefix(slots, layout)
+        if prefix and prompt.startswith(prefix) and (len(prompt) == len(prefix) or prompt[len(prefix)] in ",;"):
+            prompt = _after(prompt, len(prefix))
+            break
     else:
-        prompt = _strip_bases(prompt, slots)
+        prompt = next((p for p in (_strip_bases(prompt, slots, lay) for lay in ("sides", "plain")) if p != prompt),
+                      prompt)
     mine = {_lora_key(n) for char, outfit in slots for n, _ in _own_loras(char, outfit)}
     if loras is not None and mine:
         loras = [l for l in loras if _lora_key(l[0]) not in mine]
@@ -646,10 +669,10 @@ def strip_group(prompt: str, loras: Optional[List[Lora]],
 
 
 def _after(text: str, i: int) -> str:
-    return text[i:].lstrip().lstrip(",").lstrip()
+    return text[i:].lstrip(" \t\n,;")
 
 
-def _strip_bases(prompt: str, slots: List[Slot]) -> str:
+def _strip_bases(prompt: str, slots: List[Slot], layout: str) -> str:
     """``strip_group``'s fallback when an outfit prompt changed: strip the count tag and
     each character's base prompt in order, dropping whatever sits between them (the old
     outfit text). Text after the last base prompt stays: the last outfit's old text can't be
@@ -664,29 +687,31 @@ def _strip_bases(prompt: str, slots: List[Slot]) -> str:
     tag = count_tag(counts)
     if tag and rest.startswith(tag):
         rest = _after(rest, len(tag))
+    sep = "; " if layout == "sides" else ", "
     for i, base in enumerate(bases):
         if not base:
             continue
-        at = _find_tags(rest, base, anywhere=i > 0)
+        lead = f"{SIDES[i]}: {base}" if layout == "sides" else base
+        at = _find_tags(rest, lead, anywhere=i > 0, sep=sep)
         if at < 0:
             return prompt
-        rest = _after(rest, at + len(base))
+        rest = _after(rest, at + len(lead))
     return rest
 
 
-def _find_tags(text: str, tags: str, anywhere: bool) -> int:
+def _find_tags(text: str, tags: str, anywhere: bool, sep: str = ", ") -> int:
     """Where ``tags`` starts in ``text`` on whole tags (at the start, or with ``anywhere``
-    after a ``", "``), else -1."""
+    after ``sep``), else -1."""
     def whole(at: int) -> bool:
         end = at + len(tags)
-        return end == len(text) or text[end] == ","
+        return end == len(text) or text[end] in ",;"
     if text.startswith(tags) and whole(0):
         return 0
-    at = text.find(", " + tags) if anywhere else -1
+    at = text.find(sep + tags) if anywhere else -1
     while at >= 0:
-        if whole(at + 2):
-            return at + 2
-        at = text.find(", " + tags, at + 1)
+        if whole(at + len(sep)):
+            return at + len(sep)
+        at = text.find(sep + tags, at + 1)
     return -1
 
 
