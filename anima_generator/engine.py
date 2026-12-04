@@ -350,6 +350,11 @@ class Engine:
         self.start()
         return list(self._folder_paths.get_filename_list(folder))
 
+    def rescan(self) -> None:
+        """Forget ComfyUI's cached file lists, so the next ``list_models`` reads the folders again."""
+        self.start()
+        self._folder_paths.filename_list_cache.clear()
+
     @staticmethod
     def samplers() -> list:
         import comfy.samplers

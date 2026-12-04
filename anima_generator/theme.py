@@ -86,6 +86,7 @@ ICONS = {
     "upscale": '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
     "load": '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
     "search": '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
+    "refresh": '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
     "reset": '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
     "back": '<path d="M19 12H5M11 6l-6 6 6 6"/>',
     "up": '<path d="M6 15l6-6 6 6"/>',

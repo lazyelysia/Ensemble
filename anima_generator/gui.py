@@ -36,6 +36,7 @@ import random
 import re
 import shutil
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +123,7 @@ class Worker(QThread):
     """Owns the Engine. Starts ComfyUI, then runs queued jobs until ``stop()``."""
 
     ready = Signal(dict)            # name lists: models, loras, vaes, text_encoders, upscalers, samplers, schedulers
+    lists_refreshed = Signal(dict)  # the same, after refresh_lists() ({} if the rescan failed)
     start_failed = Signal(str)
     state = Signal(bool, int)       # busy, jobs waiting
     job_started = Signal(int)       # job id
@@ -161,6 +163,28 @@ class Worker(QThread):
         self.cancel()
         self._queue.put(None)
 
+    def refresh_lists(self) -> None:
+        """Rescan the model folders on a short-lived thread (the worker may be busy with a job)
+        and emit ``lists_refreshed``."""
+        def scan() -> None:
+            try:
+                self.engine.rescan()
+                self.lists_refreshed.emit(self._lists())
+            except Exception as ex:
+                logging.exception("rescanning the model folders failed")
+                self.error.emit(f"Could not refresh the model lists: {type(ex).__name__}: {ex}", "")
+                self.lists_refreshed.emit({})
+        threading.Thread(target=scan, name="rescan-models", daemon=True).start()
+
+    def _lists(self) -> dict:
+        e = self.engine
+        return {
+            "models": e.list_models("diffusion_models"), "loras": e.list_models("loras"),
+            "vaes": e.list_models("vae"), "text_encoders": e.list_models("text_encoders"),
+            "upscalers": e.list_models("upscale_models"),
+            "samplers": e.samplers(), "schedulers": e.schedulers(),
+        }
+
     def _drain(self) -> None:
         try:
             while True:
@@ -176,13 +200,7 @@ class Worker(QThread):
             t0 = time.perf_counter()
             self.status.emit("Starting ComfyUI…")
             self.engine.start()
-            e = self.engine
-            self.ready.emit({
-                "models": e.list_models("diffusion_models"), "loras": e.list_models("loras"),
-                "vaes": e.list_models("vae"), "text_encoders": e.list_models("text_encoders"),
-                "upscalers": e.list_models("upscale_models"),
-                "samplers": e.samplers(), "schedulers": e.schedulers(),
-            })
+            self.ready.emit(self._lists())
             self.status.emit(f"ComfyUI ready · started in {time.perf_counter() - t0:.1f} s")
         except Exception as ex:
             logging.exception("ComfyUI failed to start")
@@ -417,6 +435,7 @@ class MainWindow(QMainWindow):
                              fast_disk or bool(self.raw.fast_disk))
         w = self.worker
         w.ready.connect(self._on_ready)
+        w.lists_refreshed.connect(self._on_lists_refreshed)
         w.start_failed.connect(self._on_start_failed)
         w.state.connect(self._on_state)
         w.job_started.connect(self._on_job_started)
@@ -986,7 +1005,11 @@ class MainWindow(QMainWindow):
         return card
 
     def _model_card(self) -> Card:
-        card = Card("Model")
+        self.refresh_btn = icon_button("refresh", "Rescan the model folders (models, VAEs, text encoders, "
+                                       "LoRAs, upscalers)", size=26, icon_size=15)
+        self.refresh_btn.setEnabled(False)
+        self.refresh_btn.clicked.connect(self._refresh_lists)
+        card = Card("Model", self.refresh_btn)
         self.model = self._combo()
         self.vae = self._combo()
         self.text_encoder = self._combo()
@@ -1971,9 +1994,32 @@ class MainWindow(QMainWindow):
         self._apply_to_form()  # fills the combos and records what they show, so nothing is written yet
         self.characters_page.set_lora_names(lists["loras"])
         for w in (self.model, self.vae, self.text_encoder, self.sampler, self.scheduler, self.upscale_model,
-                  self.loras):
+                  self.loras, self.refresh_btn):
             w.setEnabled(True)
         self._on_state(False, 0)
+
+    def _refresh_lists(self) -> None:
+        self.refresh_btn.setEnabled(False)
+        self.statusBar().showMessage("Rescanning the model folders…")
+        self.worker.refresh_lists()
+
+    def _on_lists_refreshed(self, lists: dict) -> None:
+        """Refill the file combos, keeping what each one shows (a file that has gone is marked not found)."""
+        self.refresh_btn.setEnabled(True)
+        if not lists:  # the rescan failed and reported why
+            self.statusBar().clearMessage()
+            return
+        old, self.lists = self.lists, lists
+        for combo, key in ((self.model, "models"), (self.vae, "vaes"), (self.text_encoder, "text_encoders"),
+                           (self.upscale_model, "upscalers")):
+            self._fill_combo(combo, lists[key], combo.currentData())
+        self.loras.set_names(lists["loras"])
+        self.characters_page.set_lora_names(lists["loras"])
+        keys = ("models", "vaes", "text_encoders", "upscalers", "loras")
+        added = sum(len(set(lists[k]) - set(old.get(k, ()))) for k in keys)
+        gone = sum(len(set(old.get(k, ())) - set(lists[k])) for k in keys)
+        self.statusBar().showMessage(f"Model lists refreshed · {added} new, {gone} gone" if added or gone
+                                     else "Model lists refreshed · no changes", 5000)
 
     def _on_start_failed(self, msg: str) -> None:
         self._set_engine("ComfyUI failed to start", theme.RED)
