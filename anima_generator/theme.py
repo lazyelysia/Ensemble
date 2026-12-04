@@ -102,6 +102,7 @@ ICONS = {
     "check": '<path d="M5 12l5 5 9-10"/>',
     "external": '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+    "shirt": '<path d="M9 3a3 3 0 0 0 6 0l5 2.5-1.5 4.5H16v11H8V10H5.5L4 5.5z"/>',
 }
 
 
@@ -315,10 +316,10 @@ QProgressBar { background: #232b36; border: none; border-radius: 3px; min-height
 QProgressBar::chunk { background: @ACCENT; border-radius: 3px; }
 
 QListView#filmstrip, QListView#gallery, QListView#roster, QListView#charImages { background: transparent; border: none; outline: none; }
-QListWidget#packList { background: @PANEL; color: @TEXT; border: 1px solid #222a35; border-radius: 10px; outline: none; padding: 6px; }
-QListWidget#packList::item { padding: 8px 10px; border-radius: 6px; }
-QListWidget#packList::item:hover { background: @HOVER; }
-QListWidget#packList::item:selected { background: @HOVER; color: @TEXT_STRONG; }
+QListWidget#packList, QListWidget#outfitList { background: @PANEL; color: @TEXT; border: 1px solid #222a35; border-radius: 10px; outline: none; padding: 6px; }
+QListWidget#packList::item, QListWidget#outfitList::item { padding: 8px 10px; border-radius: 6px; }
+QListWidget#packList::item:hover, QListWidget#outfitList::item:hover { background: @HOVER; }
+QListWidget#packList::item:selected, QListWidget#outfitList::item:selected { background: @HOVER; color: @TEXT_STRONG; }
 QDialog { background: @PANEL; }
 
 QStatusBar { background: @RAIL; color: @TEXT3; border-top: 1px solid @LINE; min-height: 26px; }

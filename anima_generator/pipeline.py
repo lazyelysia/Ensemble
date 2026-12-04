@@ -32,6 +32,11 @@ class Source:
     model: Optional[tuple]   # (folder or None, name)
     loras: Optional[list]    # [(name, strength)]; None if the image says nothing
     character: Optional[str] = None  # character id stored in the image (``characters.PNG_KEY``)
+    outfit: Optional[str] = None     # outfit id stored in the image (``characters.OUTFIT_KEY``)
+
+    def text(self) -> Optional[Dict[str, str]]:
+        """The character/outfit text chunks to copy to an image made from this one."""
+        return {k: v for k, v in (("character", self.character), ("outfit", self.outfit)) if v} or None
 
 
 def load_source(path: Path) -> Source:
@@ -42,9 +47,10 @@ def load_source(path: Path) -> Source:
     img = Image.open(path)
     img.load()
     p = params_from_image(img)
-    char = img.info.get("character")
+    char, outfit = img.info.get("character"), img.info.get("outfit")
     return Source(path, img, p["positive"], p["negative"], p["seed"], p["model"], p["loras"],
-                  char if isinstance(char, str) and char else None)
+                  char if isinstance(char, str) and char else None,
+                  outfit if isinstance(outfit, str) and outfit and char else None)
 
 
 def inherit(settings: Settings, src: Source, keep_model: bool = False, keep_loras: bool = False,

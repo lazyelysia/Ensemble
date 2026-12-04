@@ -19,15 +19,28 @@ anything else that reads the folder share them::
     cover = "cover.jpg"
     notes = '''
     Works best at 0.7-0.85.'''
+    default_outfit = "courier"       # the outfit it opens on (optional)
+
+    [[outfits]]                      # optional, any number; after every other key
+    id = "courier"                   # kept on rename (images record it); slug of the name if missing
+    name = "Courier"
+    prompt = "black bomber jacket, cargo pants"
+    negative = ""
+    loras = ["nyx-courier-lora:0.6"]
 
 The folder name is the character's id. It is set when the character is created and kept
 when it is renamed, because images record it (PNG text chunk ``character``) to link back
 to their character. The older layout, ``<id>.toml`` and ``<id>.jpg`` directly in the
 characters folder, is moved into folders when the folder is loaded (``migrate``).
 
-Generating with a character (``compose``): the prompt is the character's prompt, then
-the scene prompt, then the config's quality template; its negative is added to the
-negative; its LoRAs go first in the LoRA chain.
+Outfits only add to the base prompt, never replace part of it, so a character with outfits
+keeps clothing out of its base prompt. "No outfit" (the base prompt alone) is always a valid
+choice. Images record the outfit id (PNG text chunk ``outfit``) beside the character's.
+
+Generating with a character (``compose``): the prompt is the character's prompt, then the
+outfit's, then the scene prompt, then the config's quality template; the character's and
+then the outfit's negative are added to the negative; the character's and then the outfit's
+LoRAs go first in the LoRA chain.
 """
 
 from __future__ import annotations
@@ -45,11 +58,24 @@ from .settings import (PROJECT_DIR, DisabledLora, Lora, Settings, format_chain_i
                        parse_chain_items, split_chain)
 
 PNG_KEY = "character"     # PNG text chunk holding the character id
+OUTFIT_KEY = "outfit"     # PNG text chunk holding the outfit id
+NO_OUTFIT = "none"        # never an outfit id: names "no outfit" (CLI --outfit none, GUI settings)
 FILE = "character.toml"   # in the character's folder
 COVER = "cover"           # stored cover: cover.jpg (or .png / .webp) in the character's folder
 OUTPUT = "output"         # images generated with the character
 COVER_SIZE = 768          # covers are stored at most this many pixels on the long side
 _COVER_SUFFIXES = (".jpg", ".png", ".webp")
+
+
+@dataclass
+class Outfit:
+    """Clothing (and anything else) added after the character's base prompt."""
+    id: str
+    name: str
+    prompt: str = ""
+    negative: str = ""
+    loras: List[Lora] = field(default_factory=list)
+    disabled_loras: List[DisabledLora] = field(default_factory=list)
 
 
 @dataclass
@@ -64,7 +90,17 @@ class Character:
     tags: List[str] = field(default_factory=list)
     notes: str = ""
     cover: Optional[str] = None  # file name in the character's folder, or an absolute path
+    outfits: List[Outfit] = field(default_factory=list)
+    default_outfit: Optional[str] = None  # an outfit id
     path: Optional[Path] = None  # its character.toml, once saved or loaded
+
+    def outfit(self, oid: Optional[str]) -> Optional[Outfit]:
+        """The outfit with id ``oid`` (None if it has none such)."""
+        return next((o for o in self.outfits if o.id == oid), None) if oid else None
+
+    def default(self) -> Optional[Outfit]:
+        """The outfit it opens on, if that still exists."""
+        return self.outfit(self.default_outfit)
 
     @property
     def folder(self) -> Optional[Path]:
@@ -92,12 +128,14 @@ class Character:
         p = self.cover_path()
         return p if p and p.parent == self.folder and p.stem == COVER else None
 
-    def full_prompt(self, template: Optional[str] = None) -> str:
-        """The prompt as it is sent with no scene: base prompt + quality template."""
-        return join_tags(self.prompt, template)
+    def full_prompt(self, template: Optional[str] = None, outfit: Optional[Outfit] = None) -> str:
+        """The prompt as it is sent with no scene: base prompt + outfit + quality template."""
+        return join_tags(self.prompt, outfit.prompt if outfit else None, template)
 
     def search_text(self) -> str:
-        return "\n".join([self.name, self.description, " ".join(self.tags), self.prompt, self.notes]).lower()
+        outfits = [f"{o.name} {o.prompt}" for o in self.outfits]
+        return "\n".join([self.name, self.description, " ".join(self.tags), self.prompt, self.notes,
+                          *outfits]).lower()
 
 
 # ------------------------------------------------------------------ folder
@@ -145,20 +183,77 @@ def load(path: Path) -> Character:
         v = data.get(key, "")
         return v.strip() if isinstance(v, str) else ""
 
-    loras = data.get("loras", [])
-    if isinstance(loras, str):
-        loras = [loras]
     try:
-        chain, disabled = split_chain(parse_chain_items(item for item in loras if isinstance(item, str)))
+        chain, disabled = _read_chain(data)
     except ValueError as e:
         raise ValueError(f"{path}: loras: {e}") from None
     tags = data.get("tags", [])
     cid = path.parent.name if path.name == FILE else path.stem
+    outfits = []
+    raw = data.get("outfits", [])
+    for n, o in enumerate(raw if isinstance(raw, list) else [], 1):
+        if not isinstance(o, dict):
+            continue
+        def otext(key: str) -> str:
+            v = o.get(key, "")
+            return v.strip() if isinstance(v, str) else ""
+        name = otext("name") or otext("id") or f"Outfit {n}"
+        oid = otext("id")
+        if not oid or oid == NO_OUTFIT or any(x.id == oid for x in outfits):
+            oid = new_outfit_id(outfits, oid or name)
+        try:
+            ochain, odisabled = _read_chain(o)
+        except ValueError as e:
+            raise ValueError(f"{path}: outfit {name!r}: loras: {e}") from None
+        outfits.append(Outfit(oid, name, otext("prompt"), otext("negative"), ochain, odisabled))
+    default = text("default_outfit")
     return Character(
         id=cid, name=text("name") or cid, prompt=text("prompt"), negative=text("negative"),
         loras=chain, disabled_loras=disabled, description=text("description"),
         tags=[t.strip() for t in tags if isinstance(t, str) and t.strip()] if isinstance(tags, list) else [],
-        notes=text("notes"), cover=text("cover") or None, path=path)
+        notes=text("notes"), cover=text("cover") or None, outfits=outfits,
+        default_outfit=default if any(o.id == default for o in outfits) else None, path=path)
+
+
+def _read_chain(data: dict) -> Tuple[List[Lora], List[DisabledLora]]:
+    loras = data.get("loras", [])
+    if isinstance(loras, str):
+        loras = [loras]
+    if not isinstance(loras, list):
+        return [], []
+    return split_chain(parse_chain_items(item for item in loras if isinstance(item, str)))
+
+
+def new_outfit_id(outfits: List[Outfit], name: str) -> str:
+    """A slug of ``name`` that no outfit in ``outfits`` uses (and never ``NO_OUTFIT``)."""
+    base = slugify(name, "outfit")
+    if base == NO_OUTFIT:
+        base = "none-outfit"
+    taken = {o.id for o in outfits}
+    oid, n = base, 2
+    while oid in taken:
+        oid, n = f"{base}-{n}", n + 1
+    return oid
+
+
+def find_outfit(char: Character, name: str) -> Optional[Outfit]:
+    """An outfit of ``char`` by id or name (case-insensitive, unique prefix allowed);
+    None for ``none`` (no outfit). ValueError naming the valid ones if there's no match."""
+    low = name.strip().lower()
+    if low in (NO_OUTFIT, ""):
+        return None
+    for key in (lambda o: o.id, lambda o: o.name.lower()):
+        hits = [o for o in char.outfits if key(o) == low]
+        if len(hits) == 1:
+            return hits[0]
+    hits = [o for o in char.outfits if o.id.startswith(low) or o.name.lower().startswith(low)]
+    if len(hits) == 1:
+        return hits[0]
+    if hits:
+        raise ValueError(f"outfit {name!r} of {char.name} is ambiguous: {', '.join(o.id for o in hits)}")
+    known = ", ".join(o.id for o in char.outfits)
+    raise ValueError(f"{char.name} has no outfit {name!r} " +
+                     (f"(known: {known}, or none)" if known else "(it has no outfits)"))
 
 
 def load_all(folder: Path) -> Tuple[List[Character], List[str]]:
@@ -249,6 +344,16 @@ def save(char: Character, folder: Path) -> Character:
         lines.append(f"cover = {toml_str(char.cover)}")
     if char.notes:
         lines.append(f"notes = {toml_str(char.notes)}")
+    if char.default():
+        lines.append(f"default_outfit = {toml_str(char.default_outfit)}")
+    for o in char.outfits:  # tables last: every key after them would belong to the table
+        lines += ["", "[[outfits]]", f"id = {toml_str(o.id)}", f"name = {toml_str(o.name)}",
+                  f"prompt = {toml_str(o.prompt)}"]
+        if o.negative:
+            lines.append(f"negative = {toml_str(o.negative)}")
+        if o.loras or o.disabled_loras:
+            items = format_chain_items(merge_chain(o.loras, o.disabled_loras))
+            lines.append(f"loras = [{', '.join(toml_str(i) for i in items)}]")
     path = folder / FILE
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text("\n".join(lines) + "\n")
@@ -306,36 +411,73 @@ def _lora_key(name: str) -> str:
 
 
 def compose(s: Settings, char: Optional[Character], prompt: str, negative: Optional[str],
-            workflow_loras: Optional[List[Lora]] = None) -> Tuple[Settings, str, Optional[str]]:
-    """Settings, prompt and negative for generating ``prompt`` (the scene) with ``char``.
+            workflow_loras: Optional[List[Lora]] = None,
+            outfit: Optional[Outfit] = None) -> Tuple[Settings, str, Optional[str]]:
+    """Settings, prompt and negative for generating ``prompt`` (the scene) with ``char``
+    wearing ``outfit`` (one of its outfits, or None).
 
     ``workflow_loras`` (``workflow.get_loras``) is the chain to add to when ``s.loras`` is
-    None (the workflow's own LoRAs). A LoRA in both chains keeps the character's strength.
+    None (the workflow's own LoRAs). A LoRA in both chains keeps the character's (or the
+    outfit's) strength; one in both the character's and the outfit's keeps the character's.
     """
     if char is None:
         return s, prompt, negative
-    prompt = join_tags(char.prompt, prompt)
-    if char.negative:
-        negative = join_tags(negative if negative is not None else s.neg_template, char.negative)
-    if char.loras:
+    prompt = join_tags(char.prompt, outfit.prompt if outfit else None, prompt)
+    extra = join_tags(char.negative, outfit.negative if outfit else None)
+    if extra:
+        negative = join_tags(negative if negative is not None else s.neg_template, extra)
+    front = _own_loras(char, outfit)
+    if front:
         base = s.loras if s.loras is not None else list(workflow_loras or [])
-        mine = {_lora_key(n) for n, _ in char.loras}
-        s = dataclasses.replace(s, loras=list(char.loras) + [l for l in base if _lora_key(l[0]) not in mine])
+        mine = {_lora_key(n) for n, _ in front}
+        s = dataclasses.replace(s, loras=front + [l for l in base if _lora_key(l[0]) not in mine])
     return s, prompt, negative
 
 
-def strip_character(prompt: str, loras: Optional[List[Lora]], char: Character) -> Tuple[str, Optional[List[Lora]]]:
-    """Undo ``compose`` on a stored prompt and LoRA chain: (scene prompt, other LoRAs)."""
-    base = join_tags(char.prompt)
-    if base and prompt.startswith(base):
-        prompt = prompt[len(base):].lstrip().lstrip(",").lstrip()
-    if loras is not None and char.loras:
-        mine = {_lora_key(n) for n, _ in char.loras}
+def _own_loras(char: Character, outfit: Optional[Outfit]) -> List[Lora]:
+    """The character's LoRAs, then the outfit's that the character doesn't already have."""
+    mine = {_lora_key(n) for n, _ in char.loras}
+    return list(char.loras) + [l for l in (outfit.loras if outfit else []) if _lora_key(l[0]) not in mine]
+
+
+def strip_character(prompt: str, loras: Optional[List[Lora]], char: Character,
+                    outfit: Optional[Outfit] = None) -> Tuple[str, Optional[List[Lora]]]:
+    """Undo ``compose`` on a stored prompt and LoRA chain: (scene prompt, other LoRAs).
+
+    It relies on the prompt starting with the character's (and outfit's) current prompt: if
+    the outfit's prompt was edited since, only the character's base prompt is removed."""
+    for base in (join_tags(char.prompt, outfit.prompt if outfit else None), join_tags(char.prompt)):
+        if base and prompt.startswith(base):
+            prompt = prompt[len(base):].lstrip().lstrip(",").lstrip()
+            break
+    front = _own_loras(char, outfit)
+    if loras is not None and front:
+        mine = {_lora_key(n) for n, _ in front}
         loras = [l for l in loras if _lora_key(l[0]) not in mine]
     return prompt, loras
 
 
+def strip_negative(negative: str, char: Character, outfit: Optional[Outfit] = None) -> str:
+    """Undo ``compose`` on a stored negative: what remains without the character's and outfit's additions."""
+    for extra in (join_tags(char.negative, outfit.negative if outfit else None), join_tags(char.negative)):
+        if extra and negative.endswith(extra):
+            return negative[:-len(extra)].rstrip().rstrip(",").rstrip()
+    return negative
+
+
+def png_text(char: Optional[Character], outfit: Optional[Outfit] = None) -> Optional[dict]:
+    """The PNG text chunks recording ``char`` and ``outfit`` (None without a character)."""
+    if char is None:
+        return None
+    return {PNG_KEY: char.id, **({OUTFIT_KEY: outfit.id} if outfit else {})}
+
+
 def describe(char: Character) -> str:
-    """One line for listings: id, name and LoRAs."""
+    """Listing lines: id, name and LoRAs, then one indented line per outfit (``*``: default)."""
     extra = f"  [{format_loras(char.loras)}]" if char.loras else ""
-    return f"{char.id:<20} {char.name}{extra}"
+    lines = [f"{char.id:<20} {char.name}{extra}"]
+    for o in char.outfits:
+        mark = "*" if o.id == char.default_outfit else " "
+        loras = f"  [{format_loras(o.loras)}]" if o.loras else ""
+        lines.append(f"  {mark} {o.id:<17} {o.name}{loras}")
+    return "\n".join(lines)

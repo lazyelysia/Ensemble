@@ -1,5 +1,6 @@
 """The Characters page: a roster of characters (cards), the selected character's sheet
-(base prompt to copy, negative, LoRAs, its images, notes) and the editor dialog.
+(base prompt to copy, negative, LoRAs, outfits, its images, notes) and the editor dialog
+(with ``OutfitsEditor`` for the character's outfits).
 Double-clicking a card (or Enter) opens that character's gallery (``open_gallery``, shown by the window).
 
 Characters are folders in the characters folder (see ``characters``); this page reads and
@@ -18,16 +19,18 @@ from PySide6.QtCore import QModelIndex, QRectF, QSize, QSortFilterProxyModel, Qt
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImageReader, QKeySequence, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap, QShortcut, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QFrame, QHBoxLayout,
-                               QLabel, QLineEdit, QListView, QMenu, QMessageBox, QPlainTextEdit,
+                               QLabel, QLineEdit, QListView, QListWidget, QListWidgetItem, QMenu, QMessageBox,
+                               QPlainTextEdit,
                                QScrollArea, QSplitter, QStyle, QStyledItemDelegate, QStyleOptionViewItem,
                                QVBoxLayout, QWidget)
 
 from . import characters as chars
 from . import theme
-from .characters import Character
+from .characters import Character, Outfit
 from .settings import merge_chain, split_chain
-from .widgets import (CharacterImages, CharacterRole, ElidedButton, ElidedLabel, LoraChain, PathRole, ThumbDelegate, ThumbRole,
-                      button, display_name, field, icon_button, label, section_label, set_tone)
+from .widgets import (CharacterImages, CharacterRole, ElidedButton, ElidedLabel, LoraChain, PathRole, Switch,
+                      ThumbDelegate, ThumbRole, button, display_name, field, icon_button, label, section_label,
+                      set_tone)
 
 IdRole = Qt.ItemDataRole.UserRole
 CoverRole = Qt.ItemDataRole.UserRole + 1     # QPixmap or None
@@ -185,6 +188,7 @@ def code_label() -> QLabel:
 # ====================================================================== page
 class CharactersPage(QWidget):
     generate_with = Signal(str)   # character id
+    generate_outfit = Signal(str, str)  # character id, outfit id
     open_gallery = Signal(str)    # character id
     open_image = Signal(str)      # image path
     status = Signal(str)
@@ -377,7 +381,8 @@ class CharactersPage(QWidget):
         self.gen_btn.setToolTip("Make this the active character and go to Generate")
         self.gen_btn.clicked.connect(lambda: self.selected and self.generate_with.emit(self.selected))
         full = button("Full prompt", "copy")
-        full.setToolTip("Copy the base prompt with the quality template appended, ready to paste elsewhere")
+        full.setToolTip("Copy the base prompt (and the default outfit's) with the quality template appended, "
+                        "ready to paste elsewhere")
         full.clicked.connect(self._copy_full)
         acts.addWidget(self.gen_btn, 1)
         acts.addWidget(full)
@@ -417,6 +422,18 @@ class CharactersPage(QWidget):
         v.addWidget(self.loras)
         v.addWidget(label("Added to the front of the LoRA chain while this is the active character.", 12,
                           "muted", wrap=True))
+        self.outfits_box, v = section("Outfits", None)
+        self.outfits_title = self.outfits_box.findChild(QLabel)
+        self.outfit_list = QVBoxLayout()
+        self.outfit_list.setSpacing(8)
+        v.addLayout(self.outfit_list)
+        self.outfits_empty = label("No outfits yet. Add one per look (clothing, accessories) to pick it when "
+                                   "generating.", 12, "muted", wrap=True)
+        v.addWidget(self.outfits_empty)
+        self.outfit_add_btn = button("Add outfit", "plus", "small")
+        self.outfit_add_btn.setToolTip("Open the editor with a new outfit")
+        self.outfit_add_btn.clicked.connect(lambda: self.edit(self.selected, add_outfit=True))
+        v.addWidget(self.outfit_add_btn, 0, Qt.AlignmentFlag.AlignLeft)
 
         imgs, v = section("Images", None)
         self.images_title = imgs.findChild(QLabel)
@@ -569,9 +586,61 @@ class CharactersPage(QWidget):
             f"<span style='color:{theme.DISABLED}'>{html.escape(display_name(n))} &nbsp;{w:.2f} &nbsp;off</span>"
             for n, w, on in merge_chain(c.loras, c.disabled_loras)))
         self.lora_box.setVisible(bool(c.loras or c.disabled_loras))
+        self._show_outfits(c)
         self.notes.setText(c.notes)
         self.notes_box.setVisible(bool(c.notes))
         self._refresh_counts()
+
+    def _show_outfits(self, c: Character) -> None:
+        while self.outfit_list.count():
+            w = self.outfit_list.takeAt(0).widget()
+            if w is not None:
+                w.hide()
+                w.deleteLater()
+        self.outfits_empty.setVisible(not c.outfits)
+        self.outfits_title.setText(f"OUTFITS · {len(c.outfits)}" if c.outfits else "OUTFITS")
+        for o in c.outfits:
+            row = QFrame()
+            row.setObjectName("loraRow")
+            rv = QVBoxLayout(row)
+            rv.setContentsMargins(12, 8, 6, 10)
+            rv.setSpacing(4)
+            top = QHBoxLayout()
+            top.setSpacing(6)
+            name = ElidedLabel(o.name)
+            name.setFont(theme.font(13, QFont.Weight.DemiBold))
+            set_tone(name, "strong")
+            top.addWidget(name, 1)
+            if o.id == c.default_outfit:
+                badge = label("default", 11, weight=QFont.Weight.DemiBold)
+                badge.setObjectName("badge")
+                top.addWidget(badge)
+            cp = icon_button("copy", f"Copy the {o.name} prompt", size=28, icon_size=14)
+            cp.clicked.connect(lambda _=False, o=o: (QGuiApplication.clipboard().setText(o.prompt),
+                                                     self.status.emit(f"Copied the {o.name} outfit prompt")))
+            gen = icon_button("sparkles", f"Generate with {c.name} in {o.name}", size=28, icon_size=14)
+            gen.clicked.connect(lambda _=False, oid=o.id: self.generate_outfit.emit(c.id, oid))
+            top.addWidget(cp)
+            top.addWidget(gen)
+            rv.addLayout(top)
+            text = label(o.prompt or "(no prompt)", 12, "secondary", wrap=True, mono=True)
+            text.setMinimumWidth(1)
+            text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            rv.addWidget(text)
+            extra = []
+            if o.negative:
+                extra.append(f"negative: {html.escape(o.negative)}")
+            on = [f"{html.escape(display_name(n))} <span style='color:{theme.ACCENT_TEXT}'>{w:.2f}</span>"
+                  for n, w in o.loras]
+            if on:
+                extra.append("LoRAs: " + ", ".join(on))
+            if extra:
+                more = label("", 11, "muted", wrap=True, mono=True)
+                more.setTextFormat(Qt.TextFormat.RichText)
+                more.setText("<br>".join(extra))
+                more.setMinimumWidth(1)
+                rv.addWidget(more)
+            self.outfit_list.addWidget(row)
 
     def _show_cover(self, c: Optional[Character]) -> None:
         if c is None:
@@ -603,8 +672,10 @@ class CharactersPage(QWidget):
     def _copy_full(self) -> None:
         c = self.get(self.selected)
         if c:
-            QGuiApplication.clipboard().setText(c.full_prompt(self.template))
-            self.status.emit(f"Copied {c.name}'s full prompt" + (" (with the quality template)" if self.template else ""))
+            QGuiApplication.clipboard().setText(c.full_prompt(self.template, c.default()))
+            what = [w for w, on in ((f"the {c.default().name} outfit" if c.default() else "", True),
+                                    ("the quality template", bool(self.template))) if on and w]
+            self.status.emit(f"Copied {c.name}'s full prompt" + (f" (with {' and '.join(what)})" if what else ""))
 
     def new_character(self, prefill: Optional[Character] = None, cover_from: Optional[str] = None) -> None:
         base = prefill or Character(id="", name="")
@@ -612,11 +683,12 @@ class CharactersPage(QWidget):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
-    def edit(self, cid: Optional[str]) -> None:
+    def edit(self, cid: Optional[str], add_outfit: bool = False) -> None:
+        """Open the editor; ``add_outfit`` starts it on a new outfit, scrolled to the Outfits section."""
         c = self.get(cid)
         if c is None:
             return
-        dlg = CharacterDialog(self, c, self.lora_names, self.current_image)
+        dlg = CharacterDialog(self, c, self.lora_names, self.current_image, add_outfit=add_outfit)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
@@ -687,6 +759,10 @@ class CharactersPage(QWidget):
         m = QMenu(self)
         m.addAction("Open gallery", lambda: self.open_gallery.emit(c.id))
         m.addAction("Generate with", lambda: self.generate_with.emit(c.id))
+        if c.outfits:
+            sub = m.addMenu("Generate in outfit")
+            for o in c.outfits:
+                sub.addAction(o.name, lambda oid=o.id: self.generate_outfit.emit(c.id, oid))
         m.addAction("Edit…", lambda: self.edit(c.id))
         m.addAction("Duplicate…", lambda: self.duplicate(c.id))
         img = self.current_image()
@@ -696,7 +772,8 @@ class CharactersPage(QWidget):
         m.addSeparator()
         m.addAction("Copy base prompt", lambda: (QGuiApplication.clipboard().setText(c.prompt),
                                                  self.status.emit(f"Copied {c.name}'s base prompt")))
-        m.addAction("Copy full prompt", lambda: (QGuiApplication.clipboard().setText(c.full_prompt(self.template)),
+        m.addAction("Copy full prompt", lambda: (QGuiApplication.clipboard().setText(c.full_prompt(self.template,
+                                                                                                c.default())),
                                                  self.status.emit(f"Copied {c.name}'s full prompt")))
         m.addAction("Copy CLI flag", lambda: (QGuiApplication.clipboard().setText(f"--character {c.id}"),
                                               self.status.emit("Copied --character " + c.id)))
@@ -725,14 +802,14 @@ class CharactersPage(QWidget):
 class CharacterDialog(QDialog):
     def __init__(self, parent: QWidget, char: Character, lora_names: List[str],
                  current_image: Callable[[], Optional[str]], cover_from: Optional[str] = None,
-                 new: bool = False) -> None:
+                 new: bool = False, add_outfit: bool = False) -> None:
         super().__init__(parent)
         self.char = char
         self.current_image = current_image
         self.cover_source: Optional[str] = cover_from  # image to copy in as the cover
         self.cover_removed = False
         self.setWindowTitle("New character" if new else f"Edit {char.name}")
-        self.resize(640, 820)
+        self.resize(720, 880)
 
         form = QWidget()
         form.setObjectName("form")
@@ -773,10 +850,11 @@ class CharacterDialog(QDialog):
         v.addLayout(top)
 
         self.prompt = QPlainTextEdit(char.prompt)
-        self.prompt.setPlaceholderText("1girl, silver hair, red eyes, black bomber jacket")
+        self.prompt.setPlaceholderText("1girl, silver hair, red eyes")
         self.prompt.setFixedHeight(110)
         self.prompt.setFont(theme.font(13, mono=True))
-        v.addWidget(field("Base prompt (goes before the scene prompt)", self.prompt))
+        v.addWidget(field("Base prompt (goes before the outfit and scene prompts; clothing goes in outfits)",
+                          self.prompt))
         self.negative = QPlainTextEdit(char.negative)
         self.negative.setPlaceholderText("Optional: added to the negative prompt, e.g. blonde hair, blue eyes")
         self.negative.setFixedHeight(64)
@@ -786,8 +864,10 @@ class CharacterDialog(QDialog):
         self.loras.set_names(lora_names)
         self.loras.set_full_chain(merge_chain(char.loras, char.disabled_loras))
         v.addWidget(self.loras)
+        self.outfits = OutfitsEditor(char.outfits, char.default_outfit, lora_names)
+        v.addWidget(self.outfits)
         self.notes = QPlainTextEdit(char.notes)
-        self.notes.setPlaceholderText("Anything worth remembering: strengths that work, outfits, references")
+        self.notes.setPlaceholderText("Anything worth remembering: strengths that work, references")
         self.notes.setFixedHeight(80)
         v.addWidget(field("Notes", self.notes))
         v.addStretch(1)
@@ -811,6 +891,9 @@ class CharacterDialog(QDialog):
         outer.addLayout(bl)
         self._update_cover()
         self.name.setFocus()
+        if add_outfit:
+            self.outfits._add()
+            QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(self.outfits, 0, 40))
 
     def _fill_cover_menu(self, m: QMenu) -> None:
         m.clear()
@@ -864,8 +947,196 @@ class CharacterDialog(QDialog):
 
     def result_character(self) -> Character:
         loras, disabled = split_chain(self.loras.full_chain())
+        outfits, default = self.outfits.result()
         return dataclasses.replace(
             self.char, name=self.name.text().strip(), description=self.desc.text().strip(),
             tags=[t.strip() for t in self.tags.text().split(",") if t.strip()],
             prompt=" ".join(self.prompt.toPlainText().split()), negative=" ".join(self.negative.toPlainText().split()),
-            loras=loras, disabled_loras=disabled, notes=self.notes.toPlainText().strip())
+            loras=loras, disabled_loras=disabled, notes=self.notes.toPlainText().strip(),
+            outfits=outfits, default_outfit=default)
+
+
+class OutfitsEditor(QWidget):
+    """The character editor's Outfits section: a list of outfits (add, duplicate, remove) and
+    the selected one's name, default switch, prompt, negative and LoRA chain. ``result()`` gives
+    the edited outfits; new ones get an id from their name then, existing ones keep theirs."""
+
+    def __init__(self, outfits: List[Outfit], default: Optional[str], lora_names: List[str]) -> None:
+        super().__init__()
+        self.outfits: List[Outfit] = [dataclasses.replace(o) for o in outfits]
+        self.default = next((i for i, o in enumerate(self.outfits) if o.id == default), None)  # index
+        self.row = -1  # the outfit shown in the editor
+        self._loading = False
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        head = QHBoxLayout()
+        head.addWidget(label("Outfits (each adds to the base prompt; pick one when generating)", 12, "secondary",
+                             QFont.Weight.Medium))
+        head.addStretch(1)
+        add = button("Add outfit", "plus", "small")
+        add.clicked.connect(self._add)
+        head.addWidget(add)
+        v.addLayout(head)
+
+        self.empty = label("No outfits. Add one per look (clothing, accessories), and keep those tags out of "
+                           "the base prompt.", 12, "muted", wrap=True)
+        v.addWidget(self.empty)
+        self.body = QWidget()
+        h = QHBoxLayout(self.body)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        col = QVBoxLayout()
+        col.setSpacing(6)
+        self.list = QListWidget()
+        self.list.setObjectName("outfitList")
+        self.list.setFixedWidth(180)
+        self.list.setMinimumHeight(150)
+        self.list.setAccessibleName("Outfits")
+        self.list.currentRowChanged.connect(self._show)
+        col.addWidget(self.list, 1)
+        acts = QHBoxLayout()
+        acts.setSpacing(4)
+        self.dup_btn = icon_button("copy", "Duplicate outfit", size=30, icon_size=15)
+        self.dup_btn.clicked.connect(self._duplicate)
+        self.del_btn = icon_button("trash", "Remove outfit", size=30, icon_size=15)
+        self.del_btn.clicked.connect(self._remove)
+        acts.addWidget(self.dup_btn)
+        acts.addWidget(self.del_btn)
+        acts.addStretch(1)
+        col.addLayout(acts)
+        h.addLayout(col)
+
+        ed = QVBoxLayout()
+        ed.setSpacing(10)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("Courier")
+        self.name.textEdited.connect(self._renamed)
+        self.is_default = Switch("Default")
+        self.is_default.setToolTip("The outfit this character starts in when picked on the Generate page "
+                                   "or with --character")
+        self.is_default.toggled.connect(self._default_toggled)
+        ed.addWidget(field("Name", self.name, self.is_default))
+        self.prompt = QPlainTextEdit()
+        self.prompt.setPlaceholderText("black bomber jacket, cargo pants, fingerless gloves")
+        self.prompt.setFixedHeight(76)
+        self.prompt.setFont(theme.font(13, mono=True))
+        ed.addWidget(field("Outfit prompt (after the base prompt)", self.prompt))
+        self.negative = QPlainTextEdit()
+        self.negative.setPlaceholderText("Optional, e.g. skirt")
+        self.negative.setFixedHeight(48)
+        self.negative.setFont(theme.font(13, mono=True))
+        ed.addWidget(field("Negative additions", self.negative))
+        self.loras = LoraChain("Outfit LoRAs", "No LoRAs. They go after the character's in the chain.")
+        self.loras.set_names(lora_names)
+        ed.addWidget(self.loras)
+        h.addLayout(ed, 1)
+        v.addWidget(self.body)
+
+        for o in self.outfits:
+            self.list.addItem(QListWidgetItem())
+        self._relabel()
+        self.list.setCurrentRow(self.default if self.default is not None else 0)
+        self._sync()
+
+    def _relabel(self) -> None:
+        for i, o in enumerate(self.outfits):
+            item = self.list.item(i)
+            item.setText((o.name or "Untitled") + (" · default" if i == self.default else ""))
+            item.setToolTip(o.prompt)
+
+    def _sync(self) -> None:
+        has = bool(self.outfits)
+        self.body.setVisible(has)
+        self.empty.setVisible(not has)
+
+    def _commit(self) -> None:
+        """Copy the editor into the outfit it shows."""
+        if 0 <= self.row < len(self.outfits):
+            loras, disabled = split_chain(self.loras.full_chain())
+            self.outfits[self.row] = dataclasses.replace(
+                self.outfits[self.row], name=self.name.text().strip(),
+                prompt=" ".join(self.prompt.toPlainText().split()),
+                negative=" ".join(self.negative.toPlainText().split()), loras=loras, disabled_loras=disabled)
+
+    def _show(self, row: int) -> None:
+        self._commit()
+        self._relabel()
+        self.row = row
+        o = self.outfits[row] if 0 <= row < len(self.outfits) else Outfit("", "")
+        self._loading = True
+        self.name.setText(o.name)
+        self.prompt.setPlainText(o.prompt)
+        self.negative.setPlainText(o.negative)
+        self.loras.set_full_chain(merge_chain(o.loras, o.disabled_loras))
+        self.is_default.setChecked(row == self.default)
+        self._loading = False
+        self.del_btn.setEnabled(row >= 0)
+        self.dup_btn.setEnabled(row >= 0)
+
+    def _renamed(self, text: str) -> None:
+        item = self.list.item(self.row)
+        if item is not None:
+            item.setText((text.strip() or "Untitled") + (" · default" if self.row == self.default else ""))
+
+    def _default_toggled(self, on: bool) -> None:
+        if self._loading or self.row < 0:
+            return
+        self.default = self.row if on else (None if self.default == self.row else self.default)
+        self._commit()
+        self._relabel()
+
+    def _insert(self, outfit: Outfit) -> None:
+        self._commit()
+        self.outfits.append(outfit)
+        self.list.addItem(QListWidgetItem())
+        self._relabel()
+        self._sync()
+        self.list.setCurrentRow(len(self.outfits) - 1)
+        self.name.setFocus()
+        self.name.selectAll()
+
+    def _add(self) -> None:
+        self._insert(Outfit("", f"Outfit {len(self.outfits) + 1}"))
+        if len(self.outfits) == 1:  # the first outfit is the default until another is picked
+            self.default = 0
+            self.is_default.setChecked(True)
+            self._relabel()
+
+    def _duplicate(self) -> None:
+        self._commit()
+        if 0 <= self.row < len(self.outfits):
+            o = self.outfits[self.row]
+            self._insert(dataclasses.replace(o, id="", name=f"{o.name} (copy)"))
+
+    def _remove(self) -> None:
+        row = self.row
+        if not 0 <= row < len(self.outfits):
+            return
+        self.row = -1  # nothing to commit: it's going
+        del self.outfits[row]
+        if self.default == row:
+            self.default = None
+        elif self.default is not None and self.default > row:
+            self.default -= 1
+        self.list.blockSignals(True)
+        self.list.takeItem(row)
+        self.list.blockSignals(False)
+        self._relabel()
+        self._sync()
+        if self.outfits:
+            self.list.setCurrentRow(-1)
+            self.list.setCurrentRow(min(row, len(self.outfits) - 1))
+        else:
+            self._show(-1)
+
+    def result(self) -> tuple:
+        """(outfits, default outfit id or None)."""
+        self._commit()
+        out: List[Outfit] = []
+        for i, o in enumerate(self.outfits):
+            name = o.name or f"Outfit {i + 1}"
+            oid = o.id or chars.new_outfit_id(out + [x for x in self.outfits if x.id], name)
+            out.append(dataclasses.replace(o, id=oid, name=name))
+        return out, (out[self.default].id if self.default is not None else None)

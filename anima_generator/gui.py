@@ -52,7 +52,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from . import characters, lorapacks, theme
-from .characters import Character
+from .characters import Character, Outfit
 from .engine import Engine, WorkflowError, find_comfy_dir
 from .gui_lorapacks import PackMenu
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
@@ -62,7 +62,7 @@ from .pipeline import copy_workflow, find_installed, inherit, load_source, save_
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
                        effective_settings, load_settings, merge_chain, missing_models, populate, resolve_names,
                        split_chain, update_config)
-from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
+from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, OutfitRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
@@ -95,6 +95,7 @@ class GenerateJob:
     upscale: bool
     out_dir: Path
     character: Optional[Character] = None
+    outfit: Optional[Outfit] = None
     id: int = 0
 
 
@@ -255,10 +256,10 @@ class Worker(QThread):
     def _run_generate(self, job: GenerateJob) -> int:
         base = load_workflow(job.settings.workflow or DEFAULT_TXT2IMG_WORKFLOW)
         s, prompt, negative = characters.compose(job.settings, job.character, job.prompt, job.negative,
-                                                 get_loras(base))
+                                                 get_loras(base), job.outfit)
         s = resolve_names(s, self.engine.list_models)
         i2i = load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW) if job.upscale else None
-        text = {characters.PNG_KEY: job.character.id} if job.character else None
+        text = characters.png_text(job.character, job.outfit)
         n = 0
         for i in range(job.count):
             seed = (job.seed + i) % (MAX_SEED + 1)
@@ -292,7 +293,7 @@ class Worker(QThread):
                       image_name=job.path.name, image_size=src.image.size, use_template=use_template)
         result = self._generate(job, wf, f"Refining {job.path.name}", images={job.path.name: src.image})
         paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}_{job.path.stem}_up",
-                            src.image.size, {characters.PNG_KEY: src.character} if src.character else None)
+                            src.image.size, src.text())
         self._emit_saved(paths, result.images)
         return len(paths)
 
@@ -306,7 +307,7 @@ def pil_to_qimage(img) -> QImage:
 class ThumbLoader(QThread):
     """Loads history thumbnails (and their stored parameters and character) off the GUI thread."""
 
-    loaded = Signal(str, QImage, str, str)
+    loaded = Signal(str, QImage, str, str, str)
 
     def __init__(self, paths: List[Path]) -> None:
         super().__init__()
@@ -316,30 +317,31 @@ class ThumbLoader(QThread):
         for p in self.paths:
             if self.isInterruptionRequested():
                 return
-            image, params, char = load_thumbnail(p)
-            self.loaded.emit(str(p), image, params, char)
+            image, (params, char, outfit) = load_thumbnail(p)
+            self.loaded.emit(str(p), image, params, char, outfit)
 
 
 def read_params(path: Path) -> tuple:
-    """The image's A1111 ``parameters`` text and character id ("" if none). PIL reads only
-    the header here; ``QImageReader.text`` would turn the newlines into spaces."""
+    """The image's A1111 ``parameters`` text, character id and outfit id ("" if none). PIL
+    reads only the header here; ``QImageReader.text`` would turn the newlines into spaces."""
     from PIL import Image
     try:
         with Image.open(path) as im:
-            text, char = im.info.get("parameters"), im.info.get(characters.PNG_KEY)
+            info = im.info
+            values = [info.get(k) for k in ("parameters", characters.PNG_KEY, characters.OUTFIT_KEY)]
     except OSError:
-        return "", ""
-    return (text if isinstance(text, str) else ""), (char if isinstance(char, str) else "")
+        return "", "", ""
+    return tuple(v if isinstance(v, str) else "" for v in values)
 
 
 def load_thumbnail(path: Path):
-    params, char = read_params(path)
+    info = read_params(path)
     reader = QImageReader(str(path))
     reader.setAutoTransform(True)
     size = reader.size()
     if size.isValid():
         reader.setScaledSize(size.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding))
-    return reader.read(), params, char
+    return reader.read(), info
 
 
 # ====================================================================== window
@@ -376,7 +378,9 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._read_config(report=False)
         self.character: Optional[Character] = None
+        self.outfit: Optional[Outfit] = None  # the active character's outfit (None: base prompt alone)
         self.gallery_char: Optional[str] = None  # the Gallery page shows only this character's images
+        self.gallery_outfit: Optional[str] = None  # ... and of those only this outfit's (NO_OUTFIT: none)
         self.ready = False
         self.busy = False
         self.queued = 0
@@ -599,6 +603,7 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._build_generate_page())
         self.characters_page = CharactersPage(self.history, lambda: self.current_path)
         self.characters_page.generate_with.connect(self._generate_with)
+        self.characters_page.generate_outfit.connect(self._generate_with)
         self.characters_page.open_gallery.connect(self.open_character_gallery)
         self.characters_page.open_image.connect(self._open_in_viewer)
         self.characters_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
@@ -706,6 +711,8 @@ class MainWindow(QMainWindow):
         if cid != self.gallery_char:
             self.gallery_char = cid
             self.search.clear()
+            self.gallery_outfit = None
+            self.proxy.set_outfit(None)
             self.proxy.set_character(cid)
             self.proxy.set_mode((self.char_filters if cid else self.filters).checkedId())
         self._update_gallery_header()
@@ -717,6 +724,7 @@ class MainWindow(QMainWindow):
         for w in (self.g_open_btn, *self.filters.buttons()):
             w.setVisible(c is None)
         self.gallery_title.setText(c.name if c else "Gallery")
+        self._build_outfit_chips(c)
         if c is not None:
             w, h = self.g_avatar.width(), self.g_avatar.height()
             self.g_avatar.setPixmap(self._avatar(c, w, h, 8))
@@ -732,8 +740,14 @@ class MainWindow(QMainWindow):
             return
         c = self.characters_page.get(self.gallery_char)
         mode = self.proxy.mode
+        outfit = c.outfit(self.gallery_outfit) if c else None
         if self.search.text().strip():
             text = "No images match the search."
+        elif c is not None and self.gallery_outfit:
+            what = f"in {outfit.name}" if outfit else "with no outfit"
+            kind = "refined images" if mode == HistoryFilter.REFINED else "txt2img images" \
+                if mode == HistoryFilter.TXT2IMG else "images"
+            text = f"No {kind} of {c.name} {what} yet."
         elif c is None:
             text = "No images yet." if self.history.rowCount() == 0 else "No images match this filter."
         elif mode == HistoryFilter.REFINED and any(
@@ -743,6 +757,54 @@ class MainWindow(QMainWindow):
         else:
             text = f"No images of {c.name} yet.\n\nImages generated with {c.name} show up here."
         self.gallery_empty.setText(text)
+
+    def _build_outfit_chips(self, c: Optional[Character]) -> None:
+        """Outfit filter chips for character gallery ``c`` (hidden unless it has outfits). Rebuilt
+        only when the character or its outfits change, so the chosen chip survives other updates."""
+        key = (c.id, tuple((o.id, o.name) for o in c.outfits)) if c is not None and c.outfits else None
+        self.outfit_chips_box.setVisible(key is not None)
+        if key == self._outfit_chip_key:
+            return
+        self._outfit_chip_key = key
+        for b in self.outfit_filters.buttons():
+            self.outfit_filters.removeButton(b)
+            b.deleteLater()
+        while self.outfit_chips.count():
+            self.outfit_chips.takeAt(0)
+        if key is None:
+            if self.gallery_outfit is not None:
+                self._set_gallery_outfit(None)
+            return
+        if self.gallery_outfit not in (None, characters.NO_OUTFIT) and c.outfit(self.gallery_outfit) is None:
+            self._set_gallery_outfit(None)  # that outfit was removed
+        icon = QLabel()
+        icon.setPixmap(theme.pixmap("shirt", theme.TEXT3, 16))
+        icon.setToolTip("Filter by outfit")
+        self.outfit_chips.addWidget(icon)
+        for oid, text in [("", "All outfits"), *((o.id, o.name) for o in c.outfits),
+                          (characters.NO_OUTFIT, "No outfit")]:
+            b = button(text, variant="chip")
+            b.setCheckable(True)
+            b.setProperty("oid", oid)
+            b.setChecked(oid == (self.gallery_outfit or ""))
+            if oid == characters.NO_OUTFIT:
+                b.setToolTip("Images made with no outfit, or before outfits")
+            self.outfit_filters.addButton(b)
+            self.outfit_chips.addWidget(b)
+        self.outfit_chips.addStretch(1)
+
+    def _set_gallery_outfit(self, oid: Optional[str]) -> None:
+        self.gallery_outfit = oid
+        self.proxy.set_outfit(oid)
+        self._update_counts()
+        self._update_gallery_empty()
+
+    def _generate_from_gallery(self) -> None:
+        """"Generate with" on a character gallery: that character, in the outfit filtered on (if any)."""
+        cid = self.gallery_char
+        if not cid:
+            return
+        self._generate_with(cid, self.gallery_outfit)
 
     def _build_status_bar(self) -> None:
         sb = self.statusBar()
@@ -868,6 +930,22 @@ class MainWindow(QMainWindow):
         ph.addWidget(self.char_clear)
         picker.mousePressEvent = lambda _e: self.char_btn.showMenu()
         card.lay.addWidget(picker)
+
+        # the active character's outfit; shown only for characters that have outfits
+        self.outfit_row = QWidget()
+        orow = QHBoxLayout(self.outfit_row)
+        orow.setContentsMargins(0, 0, 0, 0)
+        orow.setSpacing(8)
+        shirt = QLabel()
+        shirt.setPixmap(theme.pixmap("shirt", theme.TEXT3, 16))
+        shirt.setToolTip("Outfit")
+        self.outfit_combo = self._combo()
+        self.outfit_combo.setAccessibleName("Outfit")
+        self.outfit_combo.activated.connect(lambda _i: self._outfit_chosen())
+        orow.addWidget(shirt)
+        orow.addWidget(self.outfit_combo, 1)
+        self.outfit_row.hide()
+        card.lay.addWidget(self.outfit_row)
 
         self.use_template = Switch("Templates")
         head = QHBoxLayout()
@@ -1238,7 +1316,7 @@ class MainWindow(QMainWindow):
         self.g_open_btn.clicked.connect(self.open_image)
         self.g_gen_btn = button("Generate with", "sparkles", "primary", icon_color=theme.ON_ACCENT)
         self.g_gen_btn.setToolTip("Make this the active character and go to Generate")
-        self.g_gen_btn.clicked.connect(lambda: self.gallery_char and self._generate_with(self.gallery_char))
+        self.g_gen_btn.clicked.connect(self._generate_from_gallery)
         self.g_edit_btn = icon_button("edit", "Edit character", outlined=True)
         self.g_edit_btn.clicked.connect(lambda: self.characters_page.edit(self.gallery_char))
         top.addWidget(self.search, 0, Qt.AlignmentFlag.AlignBottom)
@@ -1265,6 +1343,16 @@ class MainWindow(QMainWindow):
             group.idClicked.connect(lambda _id: self._update_gallery_empty())
         chips.addStretch(1)
         hv.addLayout(chips)
+        # character gallery of a character with outfits: All outfits / each outfit / No outfit
+        self.outfit_chips_box = QWidget()
+        self.outfit_chips = QHBoxLayout(self.outfit_chips_box)
+        self.outfit_chips.setContentsMargins(0, 0, 0, 0)
+        self.outfit_chips.setSpacing(8)
+        self.outfit_filters = QButtonGroup(self)
+        self.outfit_filters.buttonClicked.connect(lambda b: self._set_gallery_outfit(b.property("oid") or None))
+        self._outfit_chip_key: Optional[tuple] = None  # (character id, outfits) the chips were built for
+        self.outfit_chips_box.hide()
+        hv.addWidget(self.outfit_chips_box)
         mv.addWidget(header)
 
         self.gallery = self._history_view(QSize(176, 222), badges=True, name="gallery", fit_height=True,
@@ -1501,6 +1589,7 @@ class MainWindow(QMainWindow):
         self.character = c
         self.qs.setValue("character", c.id if c else "")
         self.char_clear.setVisible(c is not None)
+        self._fill_outfits()
         w, h = self.char_avatar.width(), self.char_avatar.height()
         if c is None:
             self.char_name.setText("No character")
@@ -1520,7 +1609,72 @@ class MainWindow(QMainWindow):
         self.prompt_title.setText("SCENE")
         self.prompt.setPlaceholderText(f"What {c.name} is doing: rooftop at dawn, wind, looking back")
         if not quiet:
-            self.statusBar().showMessage(f"Generating with {c.name}", 4000)
+            self.statusBar().showMessage(f"Generating with {c.name}" +
+                                         (f" in {self.outfit.name}" if self.outfit else ""), 4000)
+
+    # ------------------------------------------------------------------ outfits
+    def _fill_outfits(self) -> None:
+        """The outfit picker for the active character, on its remembered outfit (QSettings
+        ``outfit/<id>``), else its default outfit, else none."""
+        c = self.character
+        combo = self.outfit_combo
+        combo.blockSignals(True)
+        combo.clear()
+        if c is not None and c.outfits:
+            for o in c.outfits:
+                combo.addItem(o.name + (" · default" if o.id == c.default_outfit else ""), o.id)
+                tip = o.prompt or "(no prompt)"
+                if o.loras:
+                    tip += "\n\nLoRAs: " + ", ".join(f"{display_name(Path(n).name)} {w:g}" for n, w in o.loras)
+                combo.setItemData(combo.count() - 1, tip, Qt.ItemDataRole.ToolTipRole)
+            combo.insertSeparator(combo.count())
+            combo.addItem("No outfit", characters.NO_OUTFIT)
+            combo.setItemData(combo.count() - 1, f"{c.name}'s base prompt alone", Qt.ItemDataRole.ToolTipRole)
+        elif c is not None:
+            combo.addItem("No outfits", characters.NO_OUTFIT)
+            combo.setItemData(0, f"{c.name} has no outfits: the base prompt alone", Qt.ItemDataRole.ToolTipRole)
+        if c is not None:
+            combo.insertSeparator(combo.count())
+            combo.addItem("Edit outfits…" if c.outfits else "Add an outfit…", self._EDIT_OUTFITS)
+        combo.blockSignals(False)
+        self.outfit_row.setVisible(c is not None)
+        if c is None or not c.outfits:
+            self.outfit = None
+            combo.setCurrentIndex(0)
+            combo.setToolTip(combo.itemData(0, Qt.ItemDataRole.ToolTipRole) or "")
+            return
+        saved = self.qs.value(f"outfit/{c.id}", "") or ""
+        if saved != characters.NO_OUTFIT and c.outfit(saved) is None:
+            saved = c.default_outfit or characters.NO_OUTFIT
+        self._set_outfit(saved, remember=False)
+
+    def _set_outfit(self, oid: Optional[str], remember: bool = True) -> None:
+        """Wear outfit ``oid`` of the active character (None or ``NO_OUTFIT``: none)."""
+        c = self.character
+        if c is None:
+            return
+        self.outfit = c.outfit(oid)
+        key = self.outfit.id if self.outfit else characters.NO_OUTFIT
+        i = self.outfit_combo.findData(key)
+        if i >= 0:
+            self.outfit_combo.setCurrentIndex(i)
+            self.outfit_combo.setToolTip(self.outfit_combo.itemData(i, Qt.ItemDataRole.ToolTipRole) or "")
+        if remember:
+            self.qs.setValue(f"outfit/{c.id}", key)
+
+    _EDIT_OUTFITS = "\x00edit"  # the picker's last item: opens the character editor
+
+    def _outfit_chosen(self) -> None:
+        if self.outfit_combo.currentData() == self._EDIT_OUTFITS:
+            c = self.character
+            self._fill_outfits()  # back on the outfit worn
+            if c is not None:
+                self.characters_page.edit(c.id, add_outfit=not c.outfits)
+            return
+        self._set_outfit(self.outfit_combo.currentData())
+        if self.character:
+            what = f"in {self.outfit.name}" if self.outfit else "with no outfit"
+            self.statusBar().showMessage(f"Generating {self.character.name} {what}", 4000)
 
     def _avatar(self, c: Character, w: int, h: int, radius: float) -> QPixmap:
         """The character's cover (else its newest image, else a placeholder), rounded."""
@@ -1544,8 +1698,13 @@ class MainWindow(QMainWindow):
         m.addAction("No character", lambda: self._set_character(None)).setEnabled(self.character is not None)
         m.addAction("Manage characters…", lambda: self._show_page(PAGE_CHARACTERS))
 
-    def _generate_with(self, cid: str) -> None:
+    def _generate_with(self, cid: str, oid: Optional[str] = None) -> None:
+        """Make ``cid`` the active character (in outfit ``oid`` if given) and go to Generate."""
         self._set_character(cid)
+        if oid and self.character and self.character.outfits:
+            self._set_outfit(oid)
+            self.statusBar().showMessage(f"Generating with {self.character.name}" +
+                                         (f" in {self.outfit.name}" if self.outfit else ""), 4000)
         self._show_page(PAGE_GENERATE)
         self.prompt.setFocus()
 
@@ -1590,12 +1749,13 @@ class MainWindow(QMainWindow):
         seed, count = self._next_seed(), self.count.value()
         job = GenerateJob(self._settings(), self.prompt.toPlainText().strip(), self._negative(),
                           seed, count, self.use_template.isChecked(), self.upscale.isChecked(),
-                          self._out_dir_for(self.character.id if self.character else None), self.character)
+                          self._out_dir_for(self.character.id if self.character else None), self.character,
+                          self.outfit if self.character else None)
         self.worker.submit(job)
         seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
         title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
         if self.character:
-            title += f" · {self.character.name}"
+            title += f" · {self.character.name}" + (f" ({self.outfit.name})" if self.outfit else "")
         self._track(job.id, title, f"{seeds} · {self.width_.value()}×{self.height_.value()}")
 
     def refine_selected(self) -> None:
@@ -1634,13 +1794,18 @@ class MainWindow(QMainWindow):
         prompt, templated = _strip_template(src.positive, tmpl)
         loras = src.loras
         char = self.characters_page.get(src.character)
+        outfit = char.outfit(src.outfit) if char else None
         if char is not None:
-            prompt, loras = characters.strip_character(prompt, loras, char)
+            prompt, loras = characters.strip_character(prompt, loras, char, outfit)
         self._set_character(char.id if char else None, quiet=True)
+        if char is not None and char.outfits:
+            self._set_outfit(outfit.id if outfit else None)
+            if src.outfit and outfit is None:
+                self.statusBar().showMessage(f"{char.name} no longer has the outfit {src.outfit!r}", 8000)
         self.prompt.setPlainText(prompt)
         neg = src.negative or ""
-        if char is not None and char.negative and neg.endswith(char.negative):
-            neg = neg[:-len(char.negative)].rstrip().rstrip(",").rstrip()
+        if char is not None:
+            neg = characters.strip_negative(neg, char, outfit)
         self.negative.setPlainText("" if templated and neg == (self.raw.neg_template or "").strip() else neg)
         self.use_template.setChecked(templated or not tmpl)
         if src.seed is not None:
@@ -1932,24 +2097,25 @@ class MainWindow(QMainWindow):
         self.loaders.append(loader)
         loader.start()
 
-    def _on_thumb(self, path: str, image: QImage, params: str, char: str) -> None:
+    def _on_thumb(self, path: str, image: QImage, params: str, char: str, outfit: str) -> None:
         item = self.items.get(path)
         if item is None:
             self.trash_page.set_thumb(path, image)
             return
-        self._set_params(item, (params, char))
+        self._set_params(item, (params, char, outfit))
         if not image.isNull():
             item.setData(QPixmap.fromImage(image), ThumbRole)
         if self.gallery_char and char == self.gallery_char:
             self._update_counts()
 
     def _set_params(self, item: QStandardItem, info: tuple) -> None:
-        """``info``: (A1111 parameters text, character id), as ``read_params`` returns them."""
-        params, char = info
+        """``info``: (A1111 parameters text, character id, outfit id), as ``read_params`` returns them."""
+        params, char, outfit = info
         path = item.data(PathRole)
         seed, badge = item_badges(path, params)
         item.setData(params, ParamsRole)
         item.setData(char or None, CharacterRole)
+        item.setData(outfit or None if char else None, OutfitRole)
         item.setData(seed, SeedRole)
         item.setData(badge, BadgeRole)
         first = params.strip().split("\n", 1)[0][:200] if params else ""
@@ -2057,8 +2223,14 @@ class MainWindow(QMainWindow):
         if c is None:
             self.gallery_sub.setText(f"{text} · {self.out_dir}")
         else:
-            mine = sum(1 for row in range(n) if self.history.index(row, 0).data(CharacterRole) == c.id)
-            self.gallery_sub.setText(f"{mine} image{'s' if mine != 1 else ''} · {c.output_dir()}")
+            mine = [self.history.index(row, 0) for row in range(n)
+                    if self.history.index(row, 0).data(CharacterRole) == c.id]
+            text = f"{len(mine)} image{'s' if len(mine) != 1 else ''}"
+            if self.gallery_outfit and c.outfits:
+                worn = sum(1 for idx in mine if (idx.data(OutfitRole) or characters.NO_OUTFIT) == self.gallery_outfit)
+                o = c.outfit(self.gallery_outfit)
+                text += f" · {worn} {'in ' + o.name if o else 'with no outfit'}"
+            self.gallery_sub.setText(f"{text} · {c.output_dir()}")
 
     # selection: one current image, mirrored in the filmstrip and the gallery grid (where
     # Ctrl / Shift+click select several around it)
@@ -2123,7 +2295,7 @@ class MainWindow(QMainWindow):
         params = image.text("parameters")
         item = self.items.get(path)
         if item is not None and item.data(ParamsRole) is None:
-            self._set_params(item, (params, image.text(characters.PNG_KEY)))
+            self._set_params(item, (params, image.text(characters.PNG_KEY), image.text(characters.OUTFIT_KEY)))
         pm = QPixmap.fromImage(image)
         for c in canvases:
             c.set_pixmap(pm, path)

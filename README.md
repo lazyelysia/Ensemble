@@ -26,6 +26,7 @@ python = ~/ComfyUI/venv/bin/python
 ./run.sh "..." --lora-pack ink-style --lora my-lora:0.4   # a saved LoRA pack, then one more LoRA
 ./run.sh --list lora-packs
 ./run.sh "rooftop at dawn" -C nyx                   # with a character: its base prompt, negative and LoRAs
+./run.sh "rooftop at dawn" -C nyx --outfit casual   # ... in one of its outfits (--outfit none: no outfit)
 ./run.sh --list characters
 ./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
 ./run.sh -i output/picture.png                      # upscale + refine an existing image
@@ -74,11 +75,15 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 - **Characters**: the prompt card starts with a character picker. With a character active, the prompt box is the
   *scene*: the character's base prompt goes first, its negative additions are added and its LoRAs go first in
   the chain. The Characters page shows each character's base prompt (copy button), negative, LoRAs, notes and the
-  images made with it; **Full prompt** copies the base prompt with the quality template. **New character**, or
+  images made with it; **Full prompt** copies the base prompt (and the default outfit's) with the quality
+  template. Under the character picker is an **outfit** picker (remembered per character, else its default
+  outfit; "No outfit" is the base prompt alone; its last item adds or edits outfits). Outfits are edited in the
+  character editor and listed on its sheet (**Add outfit**), where each has a button to generate in it. **New character**, or
   right-click an image › **New character from image** (prefills its prompt, LoRAs and cover). Images record their
   character, so searching the Gallery for a character's name finds them, and Load settings brings the character back.
   **Double-click a character's card** (or press Enter) to open its own gallery: its images (by the character
-  recorded in them, wherever they are saved), with **Refined** / txt2img / All tabs, Refined first. Images made
+  recorded in them, wherever they are saved), with **Refined** / txt2img / All tabs, Refined first, and for a
+  character with outfits a row of outfit chips (All outfits / each outfit / No outfit). Images made
   with a character, and refines of them, are saved to its `output` folder.
 - **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
   A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
@@ -87,7 +92,8 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   the image's prompt, negative and seed, and its model and LoRAs unless "Refine with the image's own model and
   LoRAs" is unchecked.
 - **Load settings** (Gallery: **Use settings**) copies a selected image's prompt (with the template and its
-  character's base prompt stripped), character, negative, seed, model, LoRAs and, for txt2img images, size, steps
+  character's base prompt and outfit stripped), character, outfit, negative, seed, model, LoRAs and, for txt2img
+  images, size, steps
   and CFG into the form.
 - History shows the output folder and the characters' output folders, newest first. Drop images onto the window, or use Open image, to add others.
   Double-click a thumbnail to open the file. In the viewer, scroll to zoom (about the cursor), drag to pan,
@@ -168,19 +174,37 @@ loaded. `character.toml`:
 name = "Nyx"
 description = "Night-shift courier"
 tags = ["original", "courier"]
-prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
+prompt = "1girl, nyx, silver hair, red eyes"
 negative = "blonde hair"            # added to the negative prompt
 loras = ["nyx-lora:0.8", "!other:0.5"]  # go first in the LoRA chain; "!" = switched off, not applied
 cover = "cover.jpg"                 # optional: in the same folder, or an absolute path
 notes = '''
 Works best at 0.7-0.85.'''
+default_outfit = "courier"          # optional: the outfit it starts in
+
+[[outfits]]                         # optional, any number; after every other key
+id = "courier"                      # kept on rename; the slug of the name if left out
+name = "Courier"
+prompt = "black bomber jacket, cargo pants"
+negative = "skirt"                  # optional
+loras = ["courier-lora:0.6"]        # optional, after the character's LoRAs
+
+[[outfits]]
+id = "casual"
+name = "Casual"
+prompt = "oversized hoodie, jeans"
 ```
 
+An outfit only adds to the base prompt, so for a character with outfits keep clothing out of `prompt`.
+
 `-C NAME` (id or name, a unique prefix is enough) generates with it (`characters.compose`): the prompt becomes
-`<character prompt>, <prompt>, <pos template>`, its negative is appended to the negative, and its LoRAs are put in
-front of the chain (a LoRA in both keeps the character's strength). With `-i`, `-C` needs a prompt. Images made with
-a character carry its id in a `character` PNG text chunk, which `-i` refines keep; both are saved to the
-character's `output` folder unless `-o` is given.
+`<character prompt>, <outfit prompt>, <prompt>, <pos template>`, its and the outfit's negatives are appended to the
+negative, and its and the outfit's LoRAs are put in front of the chain (a LoRA in both keeps the character's or
+outfit's strength). `--outfit NAME` (id or name, a unique prefix is enough) picks the outfit; without it the
+character's `default_outfit` is worn, and `--outfit none` wears none. `--list characters` lists each character's
+outfits under it (`*` marks the default). With `-i`, `-C` needs a prompt. Images made with a character carry its id
+in a `character` PNG text chunk and the outfit's id in an `outfit` chunk, which `-i` refines keep; both are saved
+to the character's `output` folder unless `-o` is given.
 
 ## LoRA packs
 

@@ -30,6 +30,7 @@ ParamsRole = Qt.ItemDataRole.UserRole + 2   # A1111 "parameters" text ("" if non
 SeedRole = Qt.ItemDataRole.UserRole + 3     # str or None
 BadgeRole = Qt.ItemDataRole.UserRole + 4    # "1.25×" / "Refined" / None
 CharacterRole = Qt.ItemDataRole.UserRole + 5  # character id stored in the image, or None
+OutfitRole = Qt.ItemDataRole.UserRole + 6     # outfit id stored in the image, or None
 
 
 # ====================================================================== helpers
@@ -1373,7 +1374,10 @@ class ThumbGrid(QListView):
 class HistoryFilter(QSortFilterProxyModel):
     """Gallery filter: search words (all must appear in the file name or its stored
     parameters), a mode (0 all, 1 txt2img, 2 refined, 3 with LoRAs) and optionally a
-    character (only images made with it)."""
+    character (only images made with it) and, with a character, an outfit (``NO_OUTFIT``:
+    images that record none)."""
+
+    NO_OUTFIT = "none"
 
     ALL, TXT2IMG, REFINED, WITH_LORAS = range(4)
 
@@ -1382,6 +1386,7 @@ class HistoryFilter(QSortFilterProxyModel):
         self._words: List[str] = []
         self._mode = 0
         self._character: Optional[str] = None
+        self._outfit: Optional[str] = None
 
     def set_query(self, text: str) -> None:
         self._refilter(lambda: setattr(self, "_words", text.lower().split()))
@@ -1391,6 +1396,10 @@ class HistoryFilter(QSortFilterProxyModel):
 
     def set_character(self, cid: Optional[str]) -> None:
         self._refilter(lambda: setattr(self, "_character", cid))
+
+    def set_outfit(self, oid: Optional[str]) -> None:
+        """Only images with outfit ``oid`` (None: any). Applies only while a character is set."""
+        self._refilter(lambda: setattr(self, "_outfit", oid))
 
     @property
     def mode(self) -> int:
@@ -1407,8 +1416,11 @@ class HistoryFilter(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802 (Qt API)
         idx = self.sourceModel().index(row, 0, parent)
-        if self._character is not None and idx.data(CharacterRole) != self._character:
-            return False
+        if self._character is not None:
+            if idx.data(CharacterRole) != self._character:
+                return False
+            if self._outfit is not None and (idx.data(OutfitRole) or self.NO_OUTFIT) != self._outfit:
+                return False
         path = idx.data(PathRole) or ""
         params = idx.data(ParamsRole) or ""
         if self._mode:
