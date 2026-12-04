@@ -98,6 +98,7 @@ ICONS = {
     "more": '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>'
             '<circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
     "menu": '<path d="M4 7h16M4 12h16M4 17h16"/>',
+    "layers": '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
     "check": '<path d="M5 12l5 5 9-10"/>',
     "external": '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
@@ -196,6 +197,7 @@ QFrame#vline { background: #262e39; border: none; }
 QFrame#card { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 12px; }
 QFrame#tile { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 10px; }
 QFrame#loraRow { background: @PANEL; border: 1px solid #222a35; border-radius: 10px; }
+QFrame#loraRow[off="true"] { background: transparent; border: 1px dashed #222a35; }
 QFrame#queueRow { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 10px; }
 QFrame#kvRow { background: transparent; border: none; border-bottom: 1px solid @DIVIDER; }
 QFrame#charPicker { background: @PANEL; border: 1px solid @RAISED_BORDER; border-radius: 10px; }
@@ -313,6 +315,10 @@ QProgressBar { background: #232b36; border: none; border-radius: 3px; min-height
 QProgressBar::chunk { background: @ACCENT; border-radius: 3px; }
 
 QListView#filmstrip, QListView#gallery, QListView#roster, QListView#charImages { background: transparent; border: none; outline: none; }
+QListWidget#packList { background: @PANEL; color: @TEXT; border: 1px solid #222a35; border-radius: 10px; outline: none; padding: 6px; }
+QListWidget#packList::item { padding: 8px 10px; border-radius: 6px; }
+QListWidget#packList::item:hover { background: @HOVER; }
+QListWidget#packList::item:selected { background: @HOVER; color: @TEXT_STRONG; }
 QDialog { background: @PANEL; }
 
 QStatusBar { background: @RAIL; color: @TEXT3; border-top: 1px solid @LINE; min-height: 26px; }

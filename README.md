@@ -23,6 +23,8 @@ python = ~/ComfyUI/venv/bin/python
 ./run.sh "..." -m my-model --lora my-lora:0.6 --steps 8 -W 832 -H 1216
 ./run.sh "..." --lora my-lora:0.6 --lora other-lora:0.4  # chain LoRAs, applied in order
 ./run.sh "..." --no-lora                            # remove all LoRAs
+./run.sh "..." --lora-pack ink-style --lora my-lora:0.4   # a saved LoRA pack, then one more LoRA
+./run.sh --list lora-packs
 ./run.sh "rooftop at dawn" -C nyx                   # with a character: its base prompt, negative and LoRAs
 ./run.sh --list characters
 ./run.sh "..." --upscale                            # generate, then upscale + refine (saves both)
@@ -64,8 +66,10 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 - **The form is the config file.** It shows the config's values (where the config sets none, the workflow's own
   value, so there is no "(workflow's)" option), and each change is written back into the config file in place,
   comments kept, like the Discord bot's slash commands do. The CLI and the bot then use exactly what the GUI shows.
-  The file is watched: edits made in an editor or by the bot show up in the form. The **LoRA chain** is exactly the
-  LoRAs applied; an empty chain writes `loras = none`. The **Settings** page has the rest of the file: prompt
+  The file is watched: edits made in an editor or by the bot show up in the form. Each row of the **LoRA chain** has an
+  on/off switch: a row switched off keeps its place and strength but isn't applied. `loras` holds only the LoRAs
+  applied (so the bot uses the same ones), the switched-off ones go in `[LORA] disabled`, and a chain with nothing
+  applied writes `loras = none`. The **Settings** page has the rest of the file: prompt
   templates, the refine sampler, the output and characters folders, the workflows and `fast_disk`.
 - **Characters**: the prompt card starts with a character picker. With a character active, the prompt box is the
   *scene*: the character's base prompt goes first, its negative additions are added and its LoRAs go first in
@@ -115,7 +119,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 |---|---|---|
 | `[PROMPT_TEMPLATE]` | `pos` (appended to the prompt), `neg` (used when no `-n`) | `--no-template` |
 | `[DIFFUSION_MODEL]` / `[CHECKPOINT]` | `diffusion_model_name` / `checkpoint_name` | `-m` / `--checkpoint` |
-| `[LORA]` | `loras` (a chain: `name:strength`, separated by commas or newlines), or the bot's `lora_name` + `strength` | `--lora NAME[:STRENGTH]` (repeatable), `--lora-strength` (default for entries without one, 1.0), `--no-lora` |
+| `[LORA]` | `loras` (a chain: `name:strength`, separated by commas or newlines), or the bot's `lora_name` + `strength`; `disabled` (LoRAs switched off in the GUI, `name:strength@position`, never applied; the bot ignores it); `packs_dir` (LoRA packs, default `lora-packs/` next to the config file) | `--lora NAME[:STRENGTH]` (repeatable), `--lora-pack NAME` (repeatable), `--lora-strength` (default for entries without one, 1.0), `--no-lora` |
 | `[VAE]` | `vae_name` | `--vae` |
 | `[TEXT_ENCODER]` | `clip_name` (the `CLIPLoader`'s file, from `models/text_encoders`) | `--text-encoder` |
 | `[TEXT2IMG]` | `workflow` (or the bot's `config`), `width`, `height` | `-w`, `-W`, `-H` |
@@ -166,7 +170,7 @@ description = "Night-shift courier"
 tags = ["original", "courier"]
 prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
 negative = "blonde hair"            # added to the negative prompt
-loras = ["nyx-lora:0.8"]            # go first in the LoRA chain
+loras = ["nyx-lora:0.8", "!other:0.5"]  # go first in the LoRA chain; "!" = switched off, not applied
 cover = "cover.jpg"                 # optional: in the same folder, or an absolute path
 notes = '''
 Works best at 0.7-0.85.'''
@@ -177,6 +181,27 @@ Works best at 0.7-0.85.'''
 front of the chain (a LoRA in both keeps the character's strength). With `-i`, `-C` needs a prompt. Images made with
 a character carry its id in a `character` PNG text chunk, which `-i` refines keep; both are saved to the
 character's `output` folder unless `-o` is given.
+
+## LoRA packs
+
+A LoRA pack is a saved LoRA chain, one TOML file in the packs folder; the file name is its id (kept when it is
+renamed). `lora-packs/ink-style.toml`:
+
+```toml
+name = "Ink style"
+description = "lineart + flat colour"
+loras = ["my-lora:0.6", "!my-other-lora:0.4"]   # "!" = switched off, not applied
+```
+
+`--lora-pack NAME` (id or name, a unique prefix is enough) puts the pack's LoRAs in the chain, skipping its
+switched-off ones. Like `--lora`, it replaces the config's chain; `--lora` and `--lora-pack` can be repeated and
+mixed, and the chain follows the order they're given in.
+
+In the GUI, the **Packs** menu on the Generate page's LoRA chain card saves the chain as a pack (switched-off
+LoRAs included) and loads one, which replaces the chain; it asks first if the chain isn't saved in any pack. The
+pack last loaded or saved is shown under the card's title, marked "edited" once the chain differs, and
+*Update "…"* writes the chain back to it. *Manage packs…* renames, describes, deletes and loads packs. The packs
+folder is on the Settings page.
 
 ## img2img / upscale
 

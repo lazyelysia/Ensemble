@@ -11,7 +11,9 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [DIFFUSION_MODEL]  diffusion_model_name
     [CHECKPOINT]       checkpoint_name
     [LORA]             loras (a chain: "name:strength, name:strength" or one per line),
-                       or the bot's single lora_name + strength
+                       or the bot's single lora_name + strength; disabled (this app only:
+                       LoRAs switched off in the chain, "name:strength@position"),
+                       packs_dir (LoRA packs, see ``lorapacks``)
     [VAE]              vae_name
     [TEXT_ENCODER]     clip_name (CLIPLoader)
     [TEXT2IMG]         workflow (or the bot's "config"), width, height
@@ -60,6 +62,8 @@ DEFAULT_UPSCALE = 1.25  # net scale of the img2img pass when nothing else sets i
 SIZE_MULTIPLE = 16      # img2img target sizes are rounded to this (VAE x8, Anima patch x2)
 
 Lora = Tuple[str, float]
+DisabledLora = Tuple[int, str, float]  # (position in the full chain, name, strength)
+ChainEntry = Tuple[str, float, bool]   # (name, strength, enabled): a chain with its switched-off rows
 
 
 @dataclass
@@ -70,6 +74,9 @@ class Settings:
     diffusion_model: Optional[str] = None
     checkpoint: Optional[str] = None
     loras: Optional[List[Lora]] = None  # None: keep the workflow's LoRAs; []: remove them
+    # LoRAs switched off in the GUI's chain: kept with their place but never applied. Their own
+    # [LORA] key, because ComfyUI-DiscordBot reads `loras` and must see only what's applied.
+    disabled_loras: Optional[List[DisabledLora]] = None
     vae: Optional[str] = None
     text_encoder: Optional[str] = None  # CLIPLoader clip_name
     width: Optional[int] = None
@@ -90,6 +97,7 @@ class Settings:
     upscale_model: Optional[str] = None     # UpscaleModelLoader model_name
     output_dir: Optional[str] = None
     characters_dir: Optional[str] = None
+    lora_packs_dir: Optional[str] = None
     fast_disk: Optional[bool] = None
     comfy_dir: Optional[str] = None  # ComfyUI checkout imported by the engine
     python: Optional[str] = None     # interpreter the launchers run (ComfyUI's venv)
@@ -138,12 +146,13 @@ _CONFIG_MAP = (
     ("UPSCALE", ("upscale_model",), "upscale_model", str),
     ("OUTPUT", ("dir",), "output_dir", str),
     ("CHARACTERS", ("dir",), "characters_dir", str),
+    ("LORA", ("packs_dir",), "lora_packs_dir", str),
     ("ENGINE", ("comfy_dir",), "comfy_dir", str),
     ("ENGINE", ("python",), "python", str),
     ("ENGINE", ("fast_disk",), "fast_disk", _bool),
 )
 # Fields that hold a path, relative to the config file's folder.
-PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir", "comfy_dir")
+PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir", "lora_packs_dir", "comfy_dir")
 NO_LORAS = "none"  # [LORA] loras = none: remove every LoRA, the workflow's too
 
 # Placeholder values shipped in the bot's example config; treat as unset.
@@ -198,6 +207,9 @@ def load_settings(path: Optional[str] = None) -> Settings:
             elif cp.get(lora, "lora_name", fallback="").strip():
                 strength = cp.get(lora, "strength", fallback="").strip()
                 values["loras"] = [(cp.get(lora, "lora_name").strip(), float(strength) if strength else 1.0)]
+            disabled = cp.get(lora, "disabled", fallback="").strip()
+            if disabled:
+                values["disabled_loras"] = parse_disabled(disabled)
         except ValueError as e:
             raise ValueError(f"{p}: [LORA]: {e}") from None
 
@@ -208,7 +220,7 @@ def load_settings(path: Optional[str] = None) -> Settings:
         wf = values.get(key)
         if wf and not Path(wf).is_absolute() and (p.parent / wf).is_file():
             values[key] = str(p.parent / wf)
-    for key in ("output_dir", "characters_dir", "comfy_dir", "python"):
+    for key in ("output_dir", "characters_dir", "lora_packs_dir", "comfy_dir", "python"):
         d = values.get(key)
         if d:
             d = Path(d).expanduser()
@@ -238,11 +250,17 @@ def format_loras(loras: Optional[List[Lora]]) -> str:
     return ", ".join(f"{n}:{w:g}" for n, w in loras)
 
 
+def format_disabled(disabled: Optional[List[DisabledLora]]) -> str:
+    return ", ".join(f"{n}:{w:g}@{i}" for i, n, w in disabled or [])
+
+
 def _format(field: str, value: Any, base: Path) -> str:
     if value is None:
         return ""
     if field == "loras":
         return format_loras(value)
+    if field == "disabled_loras":
+        return format_disabled(value)
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, float):
@@ -268,6 +286,7 @@ def update_config(path: Path, values: Dict[str, Any]) -> str:
     """
     sections = {f: (sec, keys[0]) for sec, keys, f, _ in _CONFIG_MAP}
     sections["loras"] = ("LORA", "loras")
+    sections["disabled_loras"] = ("LORA", "disabled")
     path = Path(path)
     base = path.parent
     pending: Dict[Tuple[str, str], str] = {}
@@ -437,6 +456,61 @@ def parse_loras(text: str, default_strength: float = 1.0) -> List[Lora]:
             raise ValueError(f"empty LoRA name in {item!r}")
         out.append((name.strip(), strength))
     return out
+
+
+def parse_disabled(text: str) -> List[DisabledLora]:
+    """Parse ``[LORA] disabled``: ``"name:0.6@2, other:1@0"`` into (position, name, strength).
+    An entry without ``@position`` goes at the end of the chain."""
+    out: List[DisabledLora] = []
+    for item in text.replace("\n", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        head, sep, tail = item.rpartition("@")
+        pos = int(tail) if sep and tail.strip().isdigit() else -1
+        for name, strength in parse_loras(head if pos >= 0 else item):
+            out.append((pos, name, strength))
+    return out
+
+
+def merge_chain(loras: Optional[List[Lora]], disabled: Optional[List[DisabledLora]] = None) -> List[ChainEntry]:
+    """The full chain: the applied ``loras`` with the ``disabled`` ones put back at their positions."""
+    full: List[ChainEntry] = [(n, w, True) for n, w in loras or []]
+    placed = sorted((d for d in disabled or [] if d[0] >= 0), key=lambda d: d[0])
+    for pos, name, strength in placed:
+        full.insert(min(pos, len(full)), (name, strength, False))
+    full += [(n, w, False) for pos, n, w in disabled or [] if pos < 0]
+    return full
+
+
+def split_chain(full: Iterable[ChainEntry]) -> Tuple[List[Lora], List[DisabledLora]]:
+    """Undo ``merge_chain``: (applied LoRAs, disabled ones with their positions)."""
+    loras: List[Lora] = []
+    disabled: List[DisabledLora] = []
+    for i, (name, strength, enabled) in enumerate(full):
+        if enabled:
+            loras.append((name, strength))
+        else:
+            disabled.append((i, name, strength))
+    return loras, disabled
+
+
+OFF_PREFIX = "!"  # in TOML chains (characters, packs): "!name:0.6" is a switched-off LoRA
+
+
+def parse_chain_items(items: Iterable[str]) -> List[ChainEntry]:
+    """A TOML chain (``["name:0.6", "!other:0.4"]``) as (name, strength, enabled)."""
+    out: List[ChainEntry] = []
+    for item in items:
+        item = item.strip()
+        enabled = not item.startswith(OFF_PREFIX)
+        out += [(n, w, enabled) for n, w in parse_loras(item if enabled else item[len(OFF_PREFIX):])]
+    return out
+
+
+def format_chain_items(full: Iterable[ChainEntry]) -> List[str]:
+    """Undo ``parse_chain_items``."""
+    return [f"{'' if on else OFF_PREFIX}{n}:{w:g}" for n, w, on in full]
 
 
 # ------------------------------------------------------------------ name resolution

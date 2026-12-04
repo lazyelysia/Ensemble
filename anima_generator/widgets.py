@@ -16,7 +16,8 @@ from PySide6.QtCore import (QEvent, QItemSelection, QItemSelectionModel, QModelI
                             QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer,
                             Signal)
 from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGraphicsOpacityEffect,
+                               QGridLayout,
                                QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
@@ -1560,8 +1561,11 @@ class DetailsPanel(QWidget):
 
 # ====================================================================== LoRA chain
 class LoraChain(Card):
-    """Ordered (LoRA, strength) rows: exactly the LoRAs that are applied, in order.
-    ``changed`` fires on any edit."""
+    """Ordered (LoRA, strength) rows, each with an on/off switch. A switched-off row keeps
+    its place and strength but isn't applied: ``chain()`` is what's applied, ``full_chain()``
+    includes the off rows. ``changed`` fires on any edit."""
+
+    OFF_OPACITY = 0.4
 
     changed = Signal()
 
@@ -1587,7 +1591,9 @@ class LoraChain(Card):
         self.changed.emit()
 
     def _sync(self) -> None:
-        self.badge.setText(str(len(self._rows)))
+        on = sum(r.switch.isChecked() for r in self._rows)
+        self.badge.setText(str(on) if on == len(self._rows) else f"{on}/{len(self._rows)}")
+        self.badge.setToolTip(f"{on} of {len(self._rows)} applied")
         self._empty.setText(self._empty_text)
         self._empty.setVisible(not self._rows)
 
@@ -1611,7 +1617,7 @@ class LoraChain(Card):
             combo.setCurrentIndex(idx)
         combo.blockSignals(False)
 
-    def add_row(self, name: str, strength: float) -> None:
+    def add_row(self, name: str, strength: float, enabled: bool = True) -> None:
         row = QFrame()
         row.setObjectName("loraRow")
         v = QVBoxLayout(row)
@@ -1619,6 +1625,13 @@ class LoraChain(Card):
         v.setSpacing(6)
         top = QHBoxLayout()
         top.setSpacing(2)
+        row.switch = Switch()
+        row.switch.setChecked(enabled)
+        row.switch.setToolTip("Apply this LoRA (off: kept in the chain but not applied)")
+        row.switch.setAccessibleName("Apply this LoRA")
+        row.switch.toggled.connect(lambda _on: self._toggled(row))
+        top.addWidget(row.switch)
+        top.addSpacing(6)
         row.combo = QComboBox()
         row.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         row.combo.setMinimumContentsLength(10)
@@ -1653,9 +1666,29 @@ class LoraChain(Card):
         bottom.addWidget(slider, 1)
         bottom.addWidget(row.strength)
         v.addLayout(bottom)
+        row.dim = []  # the combo and strength widgets, dimmed while the row is off
+        for w in (row.combo, slider, row.strength):
+            effect = QGraphicsOpacityEffect(w)
+            w.setGraphicsEffect(effect)
+            row.dim.append(effect)
         self._rows.append(row)
         self._box.addWidget(row)
+        self._show_state(row)
         self._sync()
+
+    def _show_state(self, row: QFrame) -> None:
+        on = row.switch.isChecked()
+        for effect in row.dim:
+            effect.setOpacity(1.0 if on else self.OFF_OPACITY)
+            effect.setEnabled(not on)  # an idle effect still renders off-screen: skip it when on
+        row.setProperty("off", not on)
+        row.style().unpolish(row)
+        row.style().polish(row)
+
+    def _toggled(self, row: QFrame) -> None:
+        self._show_state(row)
+        self._sync()
+        self.changed.emit()
 
     def _move(self, row: QFrame, delta: int) -> None:
         i = self._rows.index(row)
@@ -1669,21 +1702,32 @@ class LoraChain(Card):
     def _remove(self, row: QFrame, notify: bool = True) -> None:
         self._rows.remove(row)
         self._box.removeWidget(row)
+        row.hide()
         row.deleteLater()
         self._sync()
         if notify:
             self.changed.emit()
 
     def set_chain(self, loras: Optional[List[Tuple[str, float]]]) -> None:
-        """Show ``loras`` (None: none). Doesn't fire ``changed``."""
+        """Show ``loras`` (None: none), all switched on. Doesn't fire ``changed``."""
+        self.set_full_chain([(n, w, True) for n, w in loras or []])
+
+    def set_full_chain(self, full: Optional[List[Tuple[str, float, bool]]]) -> None:
+        """Show ``full`` (name, strength, enabled) rows. Doesn't fire ``changed``."""
         self.blockSignals(True)
         try:
             for row in list(self._rows):
                 self._remove(row, notify=False)
-            for name, strength in loras or []:
-                self.add_row(name, strength)
+            for name, strength, enabled in full or []:
+                self.add_row(name, strength, enabled)
         finally:
             self.blockSignals(False)
 
     def chain(self) -> List[Tuple[str, float]]:
-        return [(r.combo.currentData(), r.strength.value()) for r in self._rows if r.combo.currentData()]
+        """The applied LoRAs, in order."""
+        return [(n, w) for n, w, on in self.full_chain() if on]
+
+    def full_chain(self) -> List[Tuple[str, float, bool]]:
+        """Every row, switched off ones included: (name, strength, enabled)."""
+        return [(r.combo.currentData(), r.strength.value(), r.switch.isChecked())
+                for r in self._rows if r.combo.currentData()]

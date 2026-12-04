@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from anima_generator import characters, trash
+from anima_generator import characters, lorapacks, trash
 from anima_generator.engine import Engine, WorkflowError, find_comfy_dir
 from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
@@ -36,7 +36,7 @@ from anima_generator.workflow import get_loras, load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
             "vaes": "vae", "text-encoders": "text_encoders", "upscalers": "upscale_models",
-            "samplers": None, "schedulers": None, "characters": None, "trash": None}
+            "samplers": None, "schedulers": None, "characters": None, "lora-packs": None, "trash": None}
 
 # Flag name -> Settings field, for flags that override a setting directly.
 SETTING_FLAGS = ("workflow", "diffusion_model", "checkpoint", "vae", "text_encoder", "width", "height", "steps",
@@ -68,9 +68,13 @@ def main() -> int:
     g = ap.add_argument_group("generation settings (override the config file)")
     g.add_argument("-m", "--model", dest="diffusion_model", help="diffusion model (UNETLoader)")
     g.add_argument("--checkpoint", help="checkpoint (CheckpointLoader workflows)")
-    g.add_argument("--lora", action="append", metavar="NAME[:STRENGTH]",
+    # --lora and --lora-pack share one list, so the chain keeps the order they're given in.
+    g.add_argument("--lora", action="append", dest="chain", type=lambda v: ("lora", v), metavar="NAME[:STRENGTH]",
                    help="add a LoRA to the chain; repeat to chain several, in order "
                         "(replaces the config's LoRAs)")
+    g.add_argument("--lora-pack", action="append", dest="chain", type=lambda v: ("pack", v), metavar="NAME",
+                   help="add a LoRA pack's LoRAs to the chain (see --list lora-packs; its switched-off "
+                        "LoRAs are skipped); repeatable, combines with --lora in the order given")
     g.add_argument("--lora-strength", type=float, default=1.0,
                    help="strength for --lora entries that don't give one (default 1.0)")
     g.add_argument("--no-lora", action="store_true", help="remove all LoRAs (config's and workflow's)")
@@ -146,18 +150,36 @@ def main() -> int:
         settings.pos_template = settings.neg_template = None
     if a.no_lora:
         settings.loras = []
-    elif a.lora:
-        try:
-            settings.loras = [l for item in a.lora for l in parse_loras(item, a.lora_strength)]
-        except ValueError as e:
-            ap.error(f"--lora: {e}")
+    elif a.chain:
+        chain = []
+        for kind, value in a.chain:
+            if kind == "lora":
+                try:
+                    chain += parse_loras(value, a.lora_strength)
+                except ValueError as e:
+                    ap.error(f"--lora: {e}")
+                continue
+            try:
+                pack = lorapacks.find(value, lorapacks.packs_dir(settings))
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 1
+            logging.info("LoRA pack: %s (%s)", pack.name, ", ".join(f"{n}:{w:g}" for n, w in pack.loras) or "no LoRAs")
+            chain += pack.loras
+        settings.loras = chain
     settings = settings.merged(**{k: getattr(a, k) for k in SETTING_FLAGS})
     if settings.source:
         logging.info("config: %s", settings.source)
 
-    if a.list == "characters":
-        chars, errors = characters.load_all(characters.characters_dir(settings))
-        print("\n".join(characters.describe(c) for c in chars))
+    if a.list in ("characters", "lora-packs"):
+        if a.list == "characters":
+            items, errors = characters.load_all(characters.characters_dir(settings))
+            lines = [characters.describe(c) for c in items]
+        else:
+            items, errors = lorapacks.load_all(lorapacks.packs_dir(settings))
+            lines = [lorapacks.describe(p) for p in items]
+        if lines:
+            print("\n".join(lines))
         for e in errors:
             print(f"warning: {e}", file=sys.stderr)
         return 0
@@ -346,7 +368,7 @@ def _short(path: Path) -> str:
 def _inherit(settings: Settings, src: Source, a, list_files=None) -> Settings:
     """Settings for one -i source: its model and LoRAs, unless flags set them."""
     return inherit(settings, src, keep_model=bool(a.diffusion_model or a.checkpoint),
-                   keep_loras=bool(a.lora or a.no_lora), list_files=list_files)
+                   keep_loras=bool(a.chain or a.no_lora), list_files=list_files)
 
 
 def _source_prompt(a, src: Source, random_seed: int):

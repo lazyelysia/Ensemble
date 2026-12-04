@@ -15,7 +15,7 @@ anything else that reads the folder share them::
     tags = ["original", "courier"]
     prompt = "1girl, nyx, silver hair, red eyes, black bomber jacket"
     negative = "blonde hair"
-    loras = ["nyx-lora:0.8"]
+    loras = ["nyx-lora:0.8", "!other-lora:0.5"]   # "!": switched off, kept but not applied
     cover = "cover.jpg"
     notes = '''
     Works best at 0.7-0.85.'''
@@ -41,7 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-from .settings import PROJECT_DIR, Lora, Settings, format_loras, parse_loras
+from .settings import (PROJECT_DIR, DisabledLora, Lora, Settings, format_chain_items, format_loras, merge_chain,
+                       parse_chain_items, split_chain)
 
 PNG_KEY = "character"     # PNG text chunk holding the character id
 FILE = "character.toml"   # in the character's folder
@@ -57,7 +58,8 @@ class Character:
     name: str
     prompt: str = ""
     negative: str = ""
-    loras: List[Lora] = field(default_factory=list)
+    loras: List[Lora] = field(default_factory=list)  # the applied ones, in order
+    disabled_loras: List[DisabledLora] = field(default_factory=list)  # switched off: (position, name, strength)
     description: str = ""
     tags: List[str] = field(default_factory=list)
     notes: str = ""
@@ -106,13 +108,14 @@ def characters_dir(settings: Settings) -> Path:
     return base / "characters"
 
 
-def slugify(name: str) -> str:
+def slugify(name: str, fallback: str = "character") -> str:
     s = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return s[:48].strip("-") or "character"
+    return s[:48].strip("-") or fallback
 
 
-def new_id(folder: Path, name: str) -> str:
-    base = slugify(name)
+def new_id(folder: Path, name: str, fallback: str = "character") -> str:
+    """A slug of ``name`` that's free in ``folder``, as a ``<id>`` folder or an ``<id>.toml`` file."""
+    base = slugify(name, fallback)
     cid, n = base, 2
     while (folder / cid).exists() or (folder / f"{cid}.toml").exists():
         cid, n = f"{base}-{n}", n + 1
@@ -146,14 +149,14 @@ def load(path: Path) -> Character:
     if isinstance(loras, str):
         loras = [loras]
     try:
-        chain = [l for item in loras if isinstance(item, str) for l in parse_loras(item)]
+        chain, disabled = split_chain(parse_chain_items(item for item in loras if isinstance(item, str)))
     except ValueError as e:
         raise ValueError(f"{path}: loras: {e}") from None
     tags = data.get("tags", [])
     cid = path.parent.name if path.name == FILE else path.stem
     return Character(
         id=cid, name=text("name") or cid, prompt=text("prompt"), negative=text("negative"),
-        loras=chain, description=text("description"),
+        loras=chain, disabled_loras=disabled, description=text("description"),
         tags=[t.strip() for t in tags if isinstance(t, str) and t.strip()] if isinstance(tags, list) else [],
         notes=text("notes"), cover=text("cover") or None, path=path)
 
@@ -192,7 +195,7 @@ def find(name: str, folder: Path) -> Character:
     raise ValueError(f"no character {name!r} in {folder} (known: {known}){extra}")
 
 
-def _toml_str(s: str) -> str:
+def toml_str(s: str) -> str:
     s = "".join(ch for ch in s if ch in "\n\t" or ord(ch) >= 32)
     if "\n" in s and "'''" not in s:
         return f"'''\n{s}'''"
@@ -231,20 +234,21 @@ def save(char: Character, folder: Path) -> Character:
     """Write ``char`` to ``folder/<id>/character.toml`` (atomically). Returns it with ``path`` set."""
     folder = Path(folder) / char.id
     folder.mkdir(parents=True, exist_ok=True)
-    lines = [f"name = {_toml_str(char.name)}"]
+    lines = [f"name = {toml_str(char.name)}"]
     if char.description:
-        lines.append(f"description = {_toml_str(char.description)}")
+        lines.append(f"description = {toml_str(char.description)}")
     if char.tags:
-        lines.append(f"tags = [{', '.join(_toml_str(t) for t in char.tags)}]")
-    lines.append(f"prompt = {_toml_str(char.prompt)}")
+        lines.append(f"tags = [{', '.join(toml_str(t) for t in char.tags)}]")
+    lines.append(f"prompt = {toml_str(char.prompt)}")
     if char.negative:
-        lines.append(f"negative = {_toml_str(char.negative)}")
-    if char.loras:
-        lines.append(f"loras = [{', '.join(_toml_str(f'{n}:{w:g}') for n, w in char.loras)}]")
+        lines.append(f"negative = {toml_str(char.negative)}")
+    if char.loras or char.disabled_loras:
+        items = format_chain_items(merge_chain(char.loras, char.disabled_loras))
+        lines.append(f"loras = [{', '.join(toml_str(i) for i in items)}]")
     if char.cover:
-        lines.append(f"cover = {_toml_str(char.cover)}")
+        lines.append(f"cover = {toml_str(char.cover)}")
     if char.notes:
-        lines.append(f"notes = {_toml_str(char.notes)}")
+        lines.append(f"notes = {toml_str(char.notes)}")
     path = folder / FILE
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text("\n".join(lines) + "\n")

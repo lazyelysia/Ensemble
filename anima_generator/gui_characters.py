@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox, QFi
 from . import characters as chars
 from . import theme
 from .characters import Character
+from .settings import merge_chain, split_chain
 from .widgets import (CharacterImages, CharacterRole, ElidedButton, ElidedLabel, LoraChain, PathRole, ThumbDelegate, ThumbRole,
                       button, display_name, field, icon_button, label, section_label, set_tone)
 
@@ -564,9 +565,10 @@ class CharactersPage(QWidget):
         self.negative.setText(c.negative)
         self.neg_box.setVisible(bool(c.negative))
         self.loras.setText("<br>".join(
-            f"{html.escape(display_name(n))} &nbsp;<span style='color:{theme.ACCENT_TEXT}'>{w:.2f}</span>"
-            for n, w in c.loras))
-        self.lora_box.setVisible(bool(c.loras))
+            f"{html.escape(display_name(n))} &nbsp;<span style='color:{theme.ACCENT_TEXT}'>{w:.2f}</span>" if on else
+            f"<span style='color:{theme.DISABLED}'>{html.escape(display_name(n))} &nbsp;{w:.2f} &nbsp;off</span>"
+            for n, w, on in merge_chain(c.loras, c.disabled_loras)))
+        self.lora_box.setVisible(bool(c.loras or c.disabled_loras))
         self.notes.setText(c.notes)
         self.notes_box.setVisible(bool(c.notes))
         self._refresh_counts()
@@ -782,7 +784,7 @@ class CharacterDialog(QDialog):
         v.addWidget(field("Negative additions", self.negative))
         self.loras = LoraChain("LoRAs", "No LoRAs. A character LoRA goes first in the chain.")
         self.loras.set_names(lora_names)
-        self.loras.set_chain(char.loras)
+        self.loras.set_full_chain(merge_chain(char.loras, char.disabled_loras))
         v.addWidget(self.loras)
         self.notes = QPlainTextEdit(char.notes)
         self.notes.setPlaceholderText("Anything worth remembering: strengths that work, outfits, references")
@@ -861,8 +863,9 @@ class CharacterDialog(QDialog):
         self.accept()
 
     def result_character(self) -> Character:
+        loras, disabled = split_chain(self.loras.full_chain())
         return dataclasses.replace(
             self.char, name=self.name.text().strip(), description=self.desc.text().strip(),
             tags=[t.strip() for t in self.tags.text().split(",") if t.strip()],
             prompt=" ".join(self.prompt.toPlainText().split()), negative=" ".join(self.negative.toPlainText().split()),
-            loras=self.loras.chain(), notes=self.notes.toPlainText().strip())
+            loras=loras, disabled_loras=disabled, notes=self.notes.toPlainText().strip())

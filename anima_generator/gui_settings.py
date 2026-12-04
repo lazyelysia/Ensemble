@@ -119,6 +119,7 @@ class SettingsPage(QWidget):
         card, v = self._card("Folders and workflows", "Relative paths are relative to the config file's folder.")
         self.paths = {}
         for fname, title, kind in (("output_dir", "Output", "dir"), ("characters_dir", "Characters", "dir"),
+                                   ("lora_packs_dir", "LoRA packs", "dir"),
                                    ("workflow", "txt2img workflow", "file"),
                                    ("img2img_workflow", "img2img workflow", "file")):
             row = QHBoxLayout()

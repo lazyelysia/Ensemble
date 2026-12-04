@@ -51,15 +51,17 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QScrollArea, QSizePolicy, QSpinBox,
                                QSplitter, QStackedWidget, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
-from . import characters, theme
+from . import characters, lorapacks, theme
 from .characters import Character
 from .engine import Engine, WorkflowError, find_comfy_dir
+from .gui_lorapacks import PackMenu
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
 from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
 from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
-                       effective_settings, load_settings, missing_models, populate, resolve_names, update_config)
+                       effective_settings, load_settings, merge_chain, missing_models, populate, resolve_names,
+                       split_chain, update_config)
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
@@ -70,9 +72,9 @@ from .workflow import get_loras, load_workflow
 APP_NAME = "anima-generator"
 PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
 # Settings fields the Generate form edits (and saves to the config file).
-FORM_FIELDS = ("diffusion_model", "vae", "text_encoder", "loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
+FORM_FIELDS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
                "upscale_by", "upscale_model", "denoise", "ref_steps")
-NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
+NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
 THUMB = 256          # size thumbnails are loaded at (short side; sharp up to the gallery's top zoom)
 HISTORY_LIMIT = 300  # newest images loaded from each folder at startup
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
@@ -479,9 +481,10 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Reloaded {self.config_file.name}: it was changed outside the app", 6000)
 
     def _form_values(self) -> Dict[str, object]:
+        loras, disabled = split_chain(self.loras.full_chain())
         v = {"diffusion_model": self.model.currentData(), "vae": self.vae.currentData(),
              "text_encoder": self.text_encoder.currentData(),
-             "loras": self.loras.chain(), "width": self.width_.value(), "height": self.height_.value(),
+             "loras": loras, "disabled_loras": disabled or None, "width": self.width_.value(), "height": self.height_.value(),
              "steps": self.steps.value(), "cfg": self.cfg_spin.value(), "sampler": self.sampler.currentData(),
              "scheduler": self.scheduler.currentData(), "upscale_by": self.upscale_by.value(),
              "upscale_model": self.upscale_model.currentData(), "denoise": self.denoise.value(),
@@ -543,6 +546,11 @@ class MainWindow(QMainWindow):
             if characters.characters_dir(self.raw) != old_chars:
                 self.characters_page.set_folder(characters.characters_dir(self.raw))
                 self._output_dir_changed()
+        if "lora_packs_dir" in changes:
+            d = changes["lora_packs_dir"]
+            if d and not Path(d).is_absolute():
+                self.raw = dataclasses.replace(self.raw, lora_packs_dir=str(self.config_file.parent / d))
+            self.packs.restore()
         if "workflow" in changes or "img2img_workflow" in changes:
             self.statusBar().showMessage("Workflow changed: new jobs use it", 5000)
 
@@ -795,6 +803,8 @@ class MainWindow(QMainWindow):
         f.addWidget(self._prompt_card())
         f.addWidget(self._model_card())
         self.loras = LoraChain()
+        self.packs = PackMenu(self.loras, lambda: lorapacks.packs_dir(self.raw), self.qs,
+                              lambda msg: self.statusBar().showMessage(msg, 6000))
         f.addWidget(self.loras)
         f.addWidget(self._image_card())
         f.addWidget(self._sampling_card())
@@ -1400,9 +1410,10 @@ class MainWindow(QMainWindow):
             self.upscale_by.setValue(s.upscale_by)
             self.denoise.setValue(s.denoise)
             self.ref_steps.setValue(s.ref_steps)
-            self.loras.set_chain(s.loras)
+            self.loras.set_full_chain(merge_chain(s.loras, s.disabled_loras))
             if self.ready:
                 self._fill_combos()
+            self.packs.restore()
             self.settings_page.set_values(self.raw, self.config_file, self._path_defaults())
             if self.ready:
                 self.settings_page.set_lists(self.lists["samplers"], self.lists["schedulers"], self.raw)
@@ -1416,7 +1427,8 @@ class MainWindow(QMainWindow):
 
     def _path_defaults(self) -> dict:
         return {"output_dir": str(PROJECT_DIR / "output") if not self.raw.output_dir else "",
-                "characters_dir": str(characters.characters_dir(self.raw)), **DEFAULT_PATHS}
+                "characters_dir": str(characters.characters_dir(self.raw)),
+                "lora_packs_dir": str(lorapacks.packs_dir(self.raw)), **DEFAULT_PATHS}
 
     def _update_template_hint(self) -> None:
         pos, neg = (self.raw.pos_template or "").strip(), (self.raw.neg_template or "").strip()
@@ -1644,6 +1656,7 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage(f"Model {src.model[1]!r} is not installed", 8000)
             if loras is not None:
                 self.loras.set_chain(loras)
+                self.packs.refresh()
             extra = _base_pass_values(src.image)
             if extra.get("size"):
                 self._set_size(*extra["size"])
