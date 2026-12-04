@@ -28,7 +28,7 @@ from . import characters as chars
 from . import theme
 from .characters import Character, Outfit
 from .settings import merge_chain, split_chain
-from .widgets import (CharacterImages, CharacterRole, ElidedButton, ElidedLabel, LoraChain, PathRole, Switch,
+from .widgets import (CharacterImages, item_characters, ElidedButton, ElidedLabel, LoraChain, PathRole, Switch,
                       ThumbDelegate, ThumbRole, button, display_name, field, icon_button, label, section_label,
                       set_tone)
 
@@ -528,12 +528,12 @@ class CharactersPage(QWidget):
         latest: Dict[str, QPixmap] = {}
         for row in range(self.history.rowCount()):
             idx = self.history.index(row, 0)
-            cid = idx.data(CharacterRole)
-            if cid:
+            cids = item_characters(idx)
+            for cid in cids:  # group images count for each character in them
                 counts[cid] = counts.get(cid, 0) + 1
-                pm = idx.data(ThumbRole)
-                if cid not in latest and pm is not None:
-                    latest[cid] = pm
+            pm = idx.data(ThumbRole)
+            if len(cids) == 1 and cids[0] not in latest and pm is not None:  # covers: solo images only
+                latest[cids[0]] = pm
         for cid, item in self.items.items():
             item.setData(counts.get(cid, 0), CountRole)
             c = self.chars[cid]

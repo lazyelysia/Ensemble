@@ -86,6 +86,13 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   recorded in them, wherever they are saved), with **Refined** / txt2img / All tabs, Refined first, and for a
   character with outfits a row of outfit chips (All outfits / each outfit / No outfit). Images made
   with a character, and refines of them, are saved to its `output` folder.
+- **Two characters**: with a character chosen, **Add character** under its outfit puts a second one in the same
+  image, with its own outfit picker; **Swap** changes which comes first in the prompt, and its × removes it. A
+  line under them shows the count tag the prompt starts with and whether both characters' LoRAs are scaled
+  (see [Two characters in one image](#two-characters-in-one-image)). Group images are saved once, in
+  `_groups/output`, and show in the gallery of both characters, mixed in with their own images, with a "with
+  <other>" badge (elsewhere "<one> + <other>"); the outfit chips match what that character wears in them, and the
+  card counts include them. Load settings brings both characters and their outfits back.
 - **Generate** (Ctrl+Enter) queues a job; you can queue more while one runs (they're listed in the Queue tab).
   A card over the viewer shows the running job's step, progress and queue; its **Cancel** (Esc) interrupts the
   running job through `Engine.interrupt()` and clears the queue.

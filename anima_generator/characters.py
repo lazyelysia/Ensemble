@@ -545,15 +545,26 @@ def _clause(char: Character, outfit: Optional[Outfit]) -> str:
     return join_tags(char.prompt, outfit.prompt if outfit else None)
 
 
-def group_prefix(slots: List[Slot]) -> str:
-    """What ``compose_group`` puts before the scene: the count tag, then each clause."""
+def _split_slots(slots: List[Slot]) -> Tuple[str, List[str]]:
+    """(summed count tag, each slot's clause without its count tag)."""
     counts, clauses = {}, []
     for char, outfit in slots:
         c, rest = split_count(_clause(char, outfit))
         for kind, n in c.items():
             counts[kind] = counts.get(kind, 0) + n
         clauses.append(rest)
-    return join_tags(count_tag(counts), *clauses)
+    return count_tag(counts), clauses
+
+
+def group_count_tag(slots: List[Slot]) -> str:
+    """The count tag ``compose_group`` starts with (``2girls``; empty if none)."""
+    return _split_slots(slots)[0]
+
+
+def group_prefix(slots: List[Slot]) -> str:
+    """What ``compose_group`` puts before the scene: the count tag, then each clause."""
+    tag, clauses = _split_slots(slots)
+    return join_tags(tag, *clauses)
 
 
 def group_negative(slots: List[Slot]) -> str:

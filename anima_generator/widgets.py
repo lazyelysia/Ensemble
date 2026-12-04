@@ -29,11 +29,21 @@ ThumbRole = Qt.ItemDataRole.UserRole + 1    # QPixmap
 ParamsRole = Qt.ItemDataRole.UserRole + 2   # A1111 "parameters" text ("" if none)
 SeedRole = Qt.ItemDataRole.UserRole + 3     # str or None
 BadgeRole = Qt.ItemDataRole.UserRole + 4    # "1.25×" / "Refined" / None
-CharacterRole = Qt.ItemDataRole.UserRole + 5  # character id stored in the image, or None
-OutfitRole = Qt.ItemDataRole.UserRole + 6     # outfit id stored in the image, or None
+CharacterRole = Qt.ItemDataRole.UserRole + 5  # tuple of the character ids stored in the image (two: a group image), or None
+OutfitRole = Qt.ItemDataRole.UserRole + 6     # tuple of their outfit ids, by position (None: no outfit), or None
 
 
 # ====================================================================== helpers
+def item_characters(idx) -> Tuple[str, ...]:
+    """The character ids a history item (index or item) records, in order (empty: none)."""
+    return tuple(idx.data(CharacterRole) or ())
+
+
+def item_outfit(idx, cid: str) -> Optional[str]:
+    """The outfit id character ``cid`` wears in a history item (None: none, or not in it)."""
+    return next((o for c, o in zip(item_characters(idx), idx.data(OutfitRole) or ()) if c == cid), None)
+
+
 def parse_parameters(text: Optional[str]) -> dict:
     """Split A1111 ``parameters`` text into positive (without ``<lora:>`` tags), negative,
     loras ``[(name, strength)]`` and the ``details`` line as a dict."""
@@ -1014,7 +1024,9 @@ class ThumbDelegate(QStyledItemDelegate):
     ``feed_width`` set too, every tile is that wide and as tall as its image needs.
     Given a ``hires`` cache, tiles bigger than their thumbnail draw a sharp copy. With an
     ``action`` (icon name, colour), a hovered tile shows that icon as a button in its
-    bottom right corner (``ThumbGrid`` handles the click)."""
+    bottom right corner (``ThumbGrid`` handles the click). With ``badges``, a group image
+    (two characters) gets their names top left: "with <other>" when ``focus`` (a character
+    id) is one of them, as in that character's gallery."""
 
     PAD = 4  # gap between a tile's cell and its rounded frame
     ACTION = 30  # the hover button's size
@@ -1027,6 +1039,7 @@ class ThumbDelegate(QStyledItemDelegate):
         self.fit_height = fit_height
         self.zoom = 1.0
         self.feed_width = 0
+        self.focus: Optional[str] = None  # the character whose gallery this is, for group badges
         self.hires: Optional[HiResCache] = None
         self.action = action
         self.hot = QPersistentModelIndex()  # the tile whose hover button the cursor is on
@@ -1100,6 +1113,12 @@ class ThumbDelegate(QStyledItemDelegate):
                 self._badge(p, r, seed, bottom=True)
             if badge:
                 self._badge(p, r, badge, bottom=False)
+            cids = item_characters(index)
+            if len(cids) > 1:
+                names = HistoryFilter.character_names
+                others = [names.get(c, c) for c in cids if c != self.focus]
+                self._badge(p, r, ("with " if len(others) < len(cids) else "") + " + ".join(others),
+                            bottom=False, left=True)
             p.setClipping(False)
         if self.action is not None and hover:
             self._action_button(p, self.action_rect(option.rect), self.hot == index)
@@ -1118,16 +1137,19 @@ class ThumbDelegate(QStyledItemDelegate):
         p.drawPixmap(QRectF(box.center().x() - px / 2, box.center().y() - px / 2, px, px), pm, QRectF(pm.rect()))
 
     @staticmethod
-    def _badge(p: QPainter, r: QRectF, text: str, bottom: bool) -> None:
+    def _badge(p: QPainter, r: QRectF, text: str, bottom: bool, left: bool = False) -> None:
+        """A pill: bottom left (the seed, mono), top right (accent) or top ``left`` (dark)."""
         f = theme.font(10, QFont.Weight.Medium if bottom else QFont.Weight.DemiBold, mono=bottom)
         p.setFont(f)
         w = p.fontMetrics().horizontalAdvance(text) + 12
         h = 18
-        box = QRectF(r.left() + 8, r.bottom() - 8 - h, w, h) if bottom else QRectF(r.right() - 8 - w, r.top() + 8, w, h)
+        box = QRectF(r.left() + 8, r.bottom() - 8 - h, w, h) if bottom else \
+            QRectF(r.left() + 8, r.top() + 8, w, h) if left else QRectF(r.right() - 8 - w, r.top() + 8, w, h)
+        dark = bottom or left
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(11, 14, 18, 190) if bottom else QColor(theme.ACCENT))
+        p.setBrush(QColor(11, 14, 18, 190) if dark else QColor(theme.ACCENT))
         p.drawRoundedRect(box, 5, 5)
-        p.setPen(QColor(theme.TEXT_BODY if bottom else theme.ON_ACCENT))
+        p.setPen(QColor(theme.TEXT_BODY if dark else theme.ON_ACCENT))
         p.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
 
@@ -1417,9 +1439,9 @@ class HistoryFilter(QSortFilterProxyModel):
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802 (Qt API)
         idx = self.sourceModel().index(row, 0, parent)
         if self._character is not None:
-            if idx.data(CharacterRole) != self._character:
+            if self._character not in item_characters(idx):
                 return False
-            if self._outfit is not None and (idx.data(OutfitRole) or self.NO_OUTFIT) != self._outfit:
+            if self._outfit is not None and (item_outfit(idx, self._character) or self.NO_OUTFIT) != self._outfit:
                 return False
         path = idx.data(PathRole) or ""
         params = idx.data(ParamsRole) or ""
@@ -1430,8 +1452,8 @@ class HistoryFilter(QSortFilterProxyModel):
             if self._mode == 3 and "<lora:" not in params:
                 return False
         if self._words:
-            char = self.character_names.get(idx.data(CharacterRole) or "", idx.data(CharacterRole) or "")
-            hay = f"{Path(path).name}\n{params}\n{char}".lower()
+            chars = " ".join(self.character_names.get(c, c) for c in item_characters(idx))
+            hay = f"{Path(path).name}\n{params}\n{chars}".lower()
             return all(w in hay for w in self._words)
         return True
 
@@ -1455,7 +1477,7 @@ class CharacterImages(QSortFilterProxyModel):
             self.invalidateFilter()
 
     def filterAcceptsRow(self, row: int, parent: QModelIndex) -> bool:  # noqa: N802 (Qt API)
-        return self._id is not None and self.sourceModel().index(row, 0, parent).data(CharacterRole) == self._id
+        return self._id is not None and self._id in item_characters(self.sourceModel().index(row, 0, parent))
 
 
 # ====================================================================== details panel

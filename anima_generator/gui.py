@@ -38,9 +38,9 @@ import shutil
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dc_field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 from PySide6.QtCore import (QFileSystemWatcher, QItemSelectionModel, QModelIndex, QRectF, QRegularExpression,
                             QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal)
@@ -66,7 +66,7 @@ from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJE
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, OutfitRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
-                      item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
+                      item_badges, item_characters, item_outfit, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
 from .trash import Trash
 from .workflow import get_loras, load_workflow
 
@@ -95,8 +95,7 @@ class GenerateJob:
     use_template: bool
     upscale: bool
     out_dir: Path
-    character: Optional[Character] = None
-    outfit: Optional[Outfit] = None
+    slots: List[Tuple[Character, Optional[Outfit]]] = dc_field(default_factory=list)  # characters, in order
     id: int = 0
 
 
@@ -273,11 +272,11 @@ class Worker(QThread):
 
     def _run_generate(self, job: GenerateJob) -> int:
         base = load_workflow(job.settings.workflow or DEFAULT_TXT2IMG_WORKFLOW)
-        s, prompt, negative = characters.compose(job.settings, job.character, job.prompt, job.negative,
-                                                 get_loras(base), job.outfit)
+        s, prompt, negative = characters.compose_group(job.settings, job.slots, job.prompt, job.negative,
+                                                       get_loras(base), characters.group_lora_scale(job.settings))
         s = resolve_names(s, self.engine.list_models)
         i2i = load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW) if job.upscale else None
-        text = characters.png_text(job.character, job.outfit)
+        text = characters.group_png_text(job.slots)
         n = 0
         for i in range(job.count):
             seed = (job.seed + i) % (MAX_SEED + 1)
@@ -325,7 +324,7 @@ def pil_to_qimage(img) -> QImage:
 class ThumbLoader(QThread):
     """Loads history thumbnails (and their stored parameters and character) off the GUI thread."""
 
-    loaded = Signal(str, QImage, str, str, str)
+    loaded = Signal(str, QImage, str, object)
 
     def __init__(self, paths: List[Path]) -> None:
         super().__init__()
@@ -335,21 +334,22 @@ class ThumbLoader(QThread):
         for p in self.paths:
             if self.isInterruptionRequested():
                 return
-            image, (params, char, outfit) = load_thumbnail(p)
-            self.loaded.emit(str(p), image, params, char, outfit)
+            image, (params, slots) = load_thumbnail(p)
+            self.loaded.emit(str(p), image, params, slots)
 
 
 def read_params(path: Path) -> tuple:
-    """The image's A1111 ``parameters`` text, character id and outfit id ("" if none). PIL
-    reads only the header here; ``QImageReader.text`` would turn the newlines into spaces."""
+    """The image's A1111 ``parameters`` text ("" if none) and its characters as (character id,
+    outfit id or None) pairs, in order (``characters.read_group_text``). PIL reads only the
+    header here; ``QImageReader.text`` would turn the newlines into spaces."""
     from PIL import Image
     try:
         with Image.open(path) as im:
-            info = im.info
-            values = [info.get(k) for k in ("parameters", characters.PNG_KEY, characters.OUTFIT_KEY)]
+            info = dict(im.info)
     except OSError:
-        return "", "", ""
-    return tuple(v if isinstance(v, str) else "" for v in values)
+        return "", ()
+    params = info.get("parameters")
+    return params if isinstance(params, str) else "", tuple(characters.read_group_text(info))
 
 
 def load_thumbnail(path: Path):
@@ -395,8 +395,8 @@ class MainWindow(QMainWindow):
         self._last_text: Optional[str] = None  # the file as we last read or wrote it
         self._loading = False
         self._read_config(report=False)
-        self.character: Optional[Character] = None
-        self.outfit: Optional[Outfit] = None  # the active character's outfit (None: base prompt alone)
+        self._chars: List[Optional[Character]] = [None, None]  # the prompt card's character slots
+        self._outfits: List[Optional[Outfit]] = [None, None]   # ... and their outfits (None: base prompt alone)
         self.gallery_char: Optional[str] = None  # the Gallery page shows only this character's images
         self.gallery_outfit: Optional[str] = None  # ... and of those only this outfit's (NO_OUTFIT: none)
         self.ready = False
@@ -430,6 +430,7 @@ class MainWindow(QMainWindow):
         self.trash_page.reload()
         self.characters_page.set_folder(characters.characters_dir(self.raw))
         self._set_character(self.qs.value("character", "") or None, quiet=True)
+        self._set_character(self.qs.value("character2", "") or None, quiet=True, slot=1)
 
         self.worker = Worker(find_comfy_dir(comfy_dir, self.raw.comfy_dir), verbose,
                              fast_disk or bool(self.raw.fast_disk))
@@ -734,6 +735,9 @@ class MainWindow(QMainWindow):
             self.proxy.set_outfit(None)
             self.proxy.set_character(cid)
             self.proxy.set_mode((self.char_filters if cid else self.filters).checkedId())
+            for view in self.findChildren(ThumbGrid):  # group badges read "with <other>" here
+                if isinstance(view.itemDelegate(), ThumbDelegate):
+                    view.itemDelegate().focus = cid
         self._update_gallery_header()
 
     def _update_gallery_header(self) -> None:
@@ -770,7 +774,7 @@ class MainWindow(QMainWindow):
         elif c is None:
             text = "No images yet." if self.history.rowCount() == 0 else "No images match this filter."
         elif mode == HistoryFilter.REFINED and any(
-                self.history.index(r, 0).data(CharacterRole) == c.id for r in range(self.history.rowCount())):
+                c.id in item_characters(self.history.index(r, 0)) for r in range(self.history.rowCount())):
             text = (f"No refined images of {c.name} yet.\n\nUpscale one from the txt2img tab, or turn on "
                     "Upscale when generating.")
         else:
@@ -919,52 +923,40 @@ class MainWindow(QMainWindow):
 
     def _prompt_card(self) -> Card:
         card = Card("Character")
-        picker = QFrame()
-        picker.setObjectName("charPicker")
-        picker.setCursor(Qt.CursorShape.PointingHandCursor)
-        ph = QHBoxLayout(picker)
-        ph.setContentsMargins(8, 8, 6, 8)
-        ph.setSpacing(10)
-        self.char_avatar = QLabel()
-        self.char_avatar.setFixedSize(36, 44)
-        names = QVBoxLayout()
-        names.setSpacing(2)
-        self.char_name = label("No character", 13, "strong", QFont.Weight.DemiBold)
-        self.char_sub = ElidedLabel("")
-        self.char_sub.setFont(theme.font(11))
-        set_tone(self.char_sub, "muted")
-        names.addWidget(self.char_name)
-        names.addWidget(self.char_sub)
-        self.char_btn = icon_button("down", "Choose a character", size=30, icon_size=16)
-        self.char_menu = QMenu(self.char_btn)
-        self.char_menu.aboutToShow.connect(self._fill_character_menu)
-        self.char_btn.setMenu(self.char_menu)
-        self.char_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.char_btn.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
-        self.char_clear = icon_button("x", "No character", size=30, icon_size=14)
-        self.char_clear.clicked.connect(lambda: self._set_character(None))
-        ph.addWidget(self.char_avatar)
-        ph.addLayout(names, 1)
-        ph.addWidget(self.char_btn)
-        ph.addWidget(self.char_clear)
-        picker.mousePressEvent = lambda _e: self.char_btn.showMenu()
-        card.lay.addWidget(picker)
+        self.char_card = card
+        self.slot_ui = [_CharSlot(self, 0), _CharSlot(self, 1)]
+        a, b = self.slot_ui
+        card.lay.addWidget(a.picker)
+        card.lay.addWidget(a.outfit_row)
 
-        # the active character's outfit; shown only for characters that have outfits
-        self.outfit_row = QWidget()
-        orow = QHBoxLayout(self.outfit_row)
-        orow.setContentsMargins(0, 0, 0, 0)
-        orow.setSpacing(8)
-        shirt = QLabel()
-        shirt.setPixmap(theme.pixmap("shirt", theme.TEXT3, 16))
-        shirt.setToolTip("Outfit")
-        self.outfit_combo = self._combo()
-        self.outfit_combo.setAccessibleName("Outfit")
-        self.outfit_combo.activated.connect(lambda _i: self._outfit_chosen())
-        orow.addWidget(shirt)
-        orow.addWidget(self.outfit_combo, 1)
-        self.outfit_row.hide()
-        card.lay.addWidget(self.outfit_row)
+        # slot B: a second character in the same image (characters.compose_group)
+        self.swap_row = QWidget()
+        sr = QHBoxLayout(self.swap_row)
+        sr.setContentsMargins(0, 0, 0, 0)
+        sr.setSpacing(8)
+        swap = button("Swap", "swap")
+        swap.setFixedHeight(26)
+        swap.setToolTip("Swap the two characters (the first one comes first in the prompt)")
+        swap.clicked.connect(self._swap_characters)
+        for w in (_hline(), swap, _hline()):
+            sr.addWidget(w, 1 if w is not swap else 0)
+        self.swap_row.hide()
+        card.lay.addWidget(self.swap_row)
+        card.lay.addWidget(b.picker)
+        card.lay.addWidget(b.outfit_row)
+        b.picker.hide()
+        self.add_char_btn = button("Add character", "plus")
+        self.add_char_btn.setFixedHeight(30)
+        self.add_char_btn.setToolTip("Put a second character in the same image")
+        self.add_char_menu = QMenu(self.add_char_btn)
+        self.add_char_menu.aboutToShow.connect(lambda: self._fill_character_menu(1, self.add_char_menu))
+        self.add_char_btn.setMenu(self.add_char_menu)
+        self.add_char_btn.setStyleSheet("QPushButton::menu-indicator { image: none; width: 0; }")
+        self.add_char_btn.hide()
+        card.lay.addWidget(self.add_char_btn, 0, Qt.AlignmentFlag.AlignLeft)
+        self.group_hint = label("", 11, "muted", wrap=True)
+        self.group_hint.hide()
+        card.lay.addWidget(self.group_hint)
 
         self.use_template = Switch("Templates")
         head = QHBoxLayout()
@@ -1605,42 +1597,117 @@ class MainWindow(QMainWindow):
         self.loras.set_names(lists["loras"])
 
     # ------------------------------------------------------------------ characters
-    def _set_character(self, cid: Optional[str], quiet: bool = False) -> None:
+    # Two slots: slot 0 is the character, slot 1 a second character in the same image
+    # (characters.compose_group). Slot 1 is only ever set while slot 0 is.
+    _SLOT_KEYS = ("character", "character2")  # QSettings
+
+    @property
+    def character(self) -> Optional[Character]:
+        """The first (or only) character on the prompt card."""
+        return self._chars[0]
+
+    @property
+    def outfit(self) -> Optional[Outfit]:
+        """The first character's outfit (None: base prompt alone)."""
+        return self._outfits[0]
+
+    def _slots(self) -> List[characters.Slot]:
+        """The characters to generate with and their outfits, in order."""
+        return [(c, o) for c, o in zip(self._chars, self._outfits) if c is not None]
+
+    def _set_character(self, cid: Optional[str], quiet: bool = False, slot: int = 0) -> None:
         c = self.characters_page.get(cid)
         if cid and c is None and not quiet:
             self.statusBar().showMessage(f"No character {cid!r}", 5000)
-        self.character = c
-        self.qs.setValue("character", c.id if c else "")
-        self.char_clear.setVisible(c is not None)
-        self._fill_outfits()
-        w, h = self.char_avatar.width(), self.char_avatar.height()
+        other = self._chars[1 - slot]
+        if c is not None and other is not None and c.id == other.id:
+            if not quiet:
+                self.statusBar().showMessage(f"{c.name} is already in the image", 5000)
+            return
+        if slot == 0 and c is None and self._chars[1] is not None:  # the second becomes the only one
+            c, self._chars[1], self._outfits[1] = self._chars[1], None, None
+            self.qs.setValue(self._SLOT_KEYS[1], "")
+            self._fill_outfits(1)
+        if slot == 1 and self._chars[0] is None:
+            slot = 0
+        self._chars[slot] = c
+        self.qs.setValue(self._SLOT_KEYS[slot], c.id if c else "")
+        self._fill_outfits(slot)
+        self._update_slot(slot)
+        self._update_group()
+        if not quiet and c is not None:
+            o = self._outfits[slot]
+            self.statusBar().showMessage(f"Generating with {characters.slots_title(self._slots())}"
+                                         if self._chars[1] else
+                                         f"Generating with {c.name}" + (f" in {o.name}" if o else ""), 4000)
+
+    def _update_slot(self, slot: int) -> None:
+        """The picker row of ``slot``: avatar, name and prompt."""
+        ui, c = self.slot_ui[slot], self._chars[slot]
+        ui.clear.setVisible(c is not None)
+        w, h = ui.avatar.width(), ui.avatar.height()
         if c is None:
-            self.char_name.setText("No character")
+            ui.name.setText("No character")
             n = len(self.characters_page.chars)
-            self.char_sub.setText(f"Choose one of {n} to add its prompt and LoRAs" if n
-                                  else "Create characters on the Characters page")
-            self.char_avatar.setPixmap(theme.pixmap("user", theme.TEXT3, 22))
-            self.char_avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            ui.sub.setText(f"Choose one of {n} to add its prompt and LoRAs" if n
+                           else "Create characters on the Characters page")
+            ui.sub.setToolTip("")
+            ui.avatar.setPixmap(theme.pixmap("user", theme.TEXT3, 22))
+            ui.avatar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            return
+        ui.name.setText(c.name)
+        loras = ", ".join(f"{display_name(Path(n).name)} {w:g}" for n, w in c.loras)
+        ui.sub.setText(c.prompt + (f" · {loras}" if loras else ""))
+        ui.sub.setToolTip(f"{c.prompt}\n\nLoRAs: {loras}" if loras else c.prompt)
+        ui.avatar.setPixmap(self._avatar(c, w, h, 7))
+
+    def _update_group(self) -> None:
+        """What depends on how many characters are set: slot 1's rows, the swap row, Add
+        character, the hint, the card and prompt titles."""
+        a, b = self._chars
+        self.slot_ui[1].picker.setVisible(b is not None)
+        self.swap_row.setVisible(b is not None)
+        self.add_char_btn.setVisible(a is not None and b is None and len(self.characters_page.chars) > 1)
+        self.char_card.title.setText("CHARACTERS" if b else "CHARACTER")
+        if b is not None:
+            slots = self._slots()
+            bits = []
+            tag = characters.group_count_tag(slots)
+            if tag:
+                bits.append(f"Starts with {tag}")
+            scale = characters.group_lora_scale(self.raw)
+            if scale != 1 and sum(1 for c, o in slots if c.loras or (o and o.loras)) > 1:
+                bits.append(f"both characters' LoRAs ×{scale:g}")
+            bits.append(f"saved to {characters.GROUP_DIR}/")
+            self.group_hint.setText(" · ".join(bits))
+            self.group_hint.setToolTip(characters.group_prefix(slots))
+        self.group_hint.setVisible(b is not None)
+        if a is None:
             self.prompt_title.setText("PROMPT")
             self.prompt.setPlaceholderText("1girl, silver hair, night city, rain")
+        else:
+            self.prompt_title.setText("SCENE")
+            who = f"{a.name} and {b.name} are" if b else f"{a.name} is"
+            self.prompt.setPlaceholderText(f"What {who} doing: rooftop at dawn, wind, looking back")
+
+    def _swap_characters(self) -> None:
+        if self._chars[1] is None:
             return
-        self.char_name.setText(c.name)
-        loras = ", ".join(f"{display_name(Path(n).name)} {w:g}" for n, w in c.loras)
-        self.char_sub.setText(c.prompt + (f" · {loras}" if loras else ""))
-        self.char_sub.setToolTip(f"{c.prompt}\n\nLoRAs: {loras}" if loras else c.prompt)
-        self.char_avatar.setPixmap(self._avatar(c, w, h, 7))
-        self.prompt_title.setText("SCENE")
-        self.prompt.setPlaceholderText(f"What {c.name} is doing: rooftop at dawn, wind, looking back")
-        if not quiet:
-            self.statusBar().showMessage(f"Generating with {c.name}" +
-                                         (f" in {self.outfit.name}" if self.outfit else ""), 4000)
+        self._chars.reverse()
+        self._outfits.reverse()
+        for i, c in enumerate(self._chars):
+            self.qs.setValue(self._SLOT_KEYS[i], c.id if c else "")
+            self._fill_outfits(i)
+            self._update_slot(i)
+        self._update_group()
+        self.statusBar().showMessage(f"Generating with {characters.slots_title(self._slots())}", 4000)
 
     # ------------------------------------------------------------------ outfits
-    def _fill_outfits(self) -> None:
-        """The outfit picker for the active character, on its remembered outfit (QSettings
+    def _fill_outfits(self, slot: int = 0) -> None:
+        """The outfit picker of ``slot``, on its character's remembered outfit (QSettings
         ``outfit/<id>``), else its default outfit, else none."""
-        c = self.character
-        combo = self.outfit_combo
+        ui, c = self.slot_ui[slot], self._chars[slot]
+        combo = ui.outfit_combo
         combo.blockSignals(True)
         combo.clear()
         if c is not None and c.outfits:
@@ -1660,69 +1727,84 @@ class MainWindow(QMainWindow):
             combo.insertSeparator(combo.count())
             combo.addItem("Edit outfits…" if c.outfits else "Add an outfit…", self._EDIT_OUTFITS)
         combo.blockSignals(False)
-        self.outfit_row.setVisible(c is not None)
+        ui.outfit_row.setVisible(c is not None)
         if c is None or not c.outfits:
-            self.outfit = None
+            self._outfits[slot] = None
             combo.setCurrentIndex(0)
             combo.setToolTip(combo.itemData(0, Qt.ItemDataRole.ToolTipRole) or "")
             return
         saved = self.qs.value(f"outfit/{c.id}", "") or ""
         if saved != characters.NO_OUTFIT and c.outfit(saved) is None:
             saved = c.default_outfit or characters.NO_OUTFIT
-        self._set_outfit(saved, remember=False)
+        self._set_outfit(saved, remember=False, slot=slot)
 
-    def _set_outfit(self, oid: Optional[str], remember: bool = True) -> None:
-        """Wear outfit ``oid`` of the active character (None or ``NO_OUTFIT``: none)."""
-        c = self.character
+    def _set_outfit(self, oid: Optional[str], remember: bool = True, slot: int = 0) -> None:
+        """Dress the character in ``slot`` in its outfit ``oid`` (None or ``NO_OUTFIT``: none)."""
+        c = self._chars[slot]
         if c is None:
             return
-        self.outfit = c.outfit(oid)
-        key = self.outfit.id if self.outfit else characters.NO_OUTFIT
-        i = self.outfit_combo.findData(key)
+        self._outfits[slot] = c.outfit(oid)
+        key = self._outfits[slot].id if self._outfits[slot] else characters.NO_OUTFIT
+        combo = self.slot_ui[slot].outfit_combo
+        i = combo.findData(key)
         if i >= 0:
-            self.outfit_combo.setCurrentIndex(i)
-            self.outfit_combo.setToolTip(self.outfit_combo.itemData(i, Qt.ItemDataRole.ToolTipRole) or "")
+            combo.setCurrentIndex(i)
+            combo.setToolTip(combo.itemData(i, Qt.ItemDataRole.ToolTipRole) or "")
         if remember:
             self.qs.setValue(f"outfit/{c.id}", key)
+        if self._chars[1] is not None:
+            self._update_group()  # the count tag and LoRA note may change
 
     _EDIT_OUTFITS = "\x00edit"  # the picker's last item: opens the character editor
 
-    def _outfit_chosen(self) -> None:
-        if self.outfit_combo.currentData() == self._EDIT_OUTFITS:
-            c = self.character
-            self._fill_outfits()  # back on the outfit worn
+    def _outfit_chosen(self, slot: int = 0) -> None:
+        combo, c = self.slot_ui[slot].outfit_combo, self._chars[slot]
+        if combo.currentData() == self._EDIT_OUTFITS:
+            self._fill_outfits(slot)  # back on the outfit worn
             if c is not None:
                 self.characters_page.edit(c.id, add_outfit=not c.outfits)
             return
-        self._set_outfit(self.outfit_combo.currentData())
-        if self.character:
-            what = f"in {self.outfit.name}" if self.outfit else "with no outfit"
-            self.statusBar().showMessage(f"Generating {self.character.name} {what}", 4000)
+        self._set_outfit(combo.currentData(), slot=slot)
+        if c is not None:
+            o = self._outfits[slot]
+            what = f"in {o.name}" if o else "with no outfit"
+            self.statusBar().showMessage(f"Generating {c.name} {what}", 4000)
 
     def _avatar(self, c: Character, w: int, h: int, radius: float) -> QPixmap:
-        """The character's cover (else its newest image, else a placeholder), rounded."""
+        """The character's cover (else its newest solo image, else a placeholder), rounded."""
         item = self.characters_page.items.get(c.id)
         pm = load_cover(c.cover_path(), 120) or (item.data(CoverRole) if item else None)
         return _rounded(pm or placeholder_cover(c.id, c.name, w, h), w, h, radius)
 
-    def _out_dir_for(self, cid: Optional[str]) -> Path:
-        """Where images made with character ``cid`` go: its output folder, else the output folder."""
-        return characters.output_dir(characters.characters_dir(self.raw), cid) or self.out_dir
+    def _out_dir_for(self, cids) -> Path:
+        """Where images made with the characters ``cids`` (ids, in order) go: the group folder
+        for two, the character's output folder for one, else the output folder."""
+        folder = characters.characters_dir(self.raw)
+        cids = [c for c in cids or () if c]
+        if len(cids) > 1:
+            return characters.group_output_dir(folder)
+        return characters.output_dir(folder, cids[0] if cids else None) or self.out_dir
 
-    def _fill_character_menu(self) -> None:
-        m = self.char_menu
-        m.clear()
+    def _fill_character_menu(self, slot: int, menu: QMenu) -> None:
+        menu.clear()
+        cur, other = self._chars[slot], self._chars[1 - slot]
         for c in self.characters_page.all():
-            a = m.addAction(c.name, lambda cid=c.id: self._set_character(cid))
+            a = menu.addAction(c.name, lambda cid=c.id: self._set_character(cid, slot=slot))
             a.setCheckable(True)
-            a.setChecked(self.character is not None and c.id == self.character.id)
+            a.setChecked(cur is not None and c.id == cur.id)
+            if other is not None and c.id == other.id:
+                a.setEnabled(False)  # already the other character
         if self.characters_page.chars:
-            m.addSeparator()
-        m.addAction("No character", lambda: self._set_character(None)).setEnabled(self.character is not None)
-        m.addAction("Manage characters…", lambda: self._show_page(PAGE_CHARACTERS))
+            menu.addSeparator()
+        if slot == 0:
+            menu.addAction("No character", lambda: self._set_character(None)).setEnabled(cur is not None)
+        elif cur is not None:
+            menu.addAction("Remove the second character", lambda: self._set_character(None, slot=1))
+        menu.addAction("Manage characters…", lambda: self._show_page(PAGE_CHARACTERS))
 
     def _generate_with(self, cid: str, oid: Optional[str] = None) -> None:
-        """Make ``cid`` the active character (in outfit ``oid`` if given) and go to Generate."""
+        """Make ``cid`` the only character (in outfit ``oid`` if given) and go to Generate."""
+        self._set_character(None, quiet=True, slot=1)
         self._set_character(cid)
         if oid and self.character and self.character.outfits:
             self._set_outfit(oid)
@@ -1733,8 +1815,19 @@ class MainWindow(QMainWindow):
 
     def _characters_changed(self) -> None:
         HistoryFilter.character_names = {c.id: c.name for c in self.characters_page.chars.values()}
-        cid = self.character.id if self.character else self.qs.value("character", "") or None
-        self._set_character(cid if cid in self.characters_page.chars else None, quiet=True)
+        ids = [c.id if c else self.qs.value(key, "") or None for c, key in zip(self._chars, self._SLOT_KEYS)]
+        ids = [cid if cid in self.characters_page.chars else None for cid in ids]
+        if ids[0] is None:  # the first was deleted: the second becomes the only one
+            ids = [ids[1], None]
+        self._chars, self._outfits = [None, None], [None, None]
+        self._set_character(ids[0], quiet=True)
+        if self.character is not None and ids[1]:
+            self._set_character(ids[1], quiet=True, slot=1)
+        else:  # (slot 1 set to None would mean slot 0 here)
+            self.qs.setValue(self._SLOT_KEYS[1], "")
+            self._fill_outfits(1)
+            self._update_slot(1)
+            self._update_group()
         if self.gallery_char and self.gallery_char not in self.characters_page.chars:  # deleted
             on_it = self.pages.currentIndex() == PAGE_GALLERY
             self._set_gallery_character(None)
@@ -1770,15 +1863,15 @@ class MainWindow(QMainWindow):
         if not self.ready:
             return
         seed, count = self._next_seed(), self.count.value()
+        slots = self._slots()
         job = GenerateJob(self._settings(), self.prompt.toPlainText().strip(), self._negative(),
                           seed, count, self.use_template.isChecked(), self.upscale.isChecked(),
-                          self._out_dir_for(self.character.id if self.character else None), self.character,
-                          self.outfit if self.character else None)
+                          self._out_dir_for([c.id for c, _ in slots]), slots)
         self.worker.submit(job)
         seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
         title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
-        if self.character:
-            title += f" · {self.character.name}" + (f" ({self.outfit.name})" if self.outfit else "")
+        if slots:
+            title += f" · {characters.slots_title(slots)}"
         self._track(job.id, title, f"{seeds} · {self.width_.value()}×{self.height_.value()}")
 
     def refine_selected(self) -> None:
@@ -1786,11 +1879,11 @@ class MainWindow(QMainWindow):
         if not self.ready or not path:
             return
         item = self.items.get(path)
-        cid = item.data(CharacterRole) if item is not None and item.data(ParamsRole) is not None \
-            else read_params(Path(path))[1]
+        cids = item_characters(item) if item is not None and item.data(ParamsRole) is not None \
+            else [cid for cid, _ in read_params(Path(path))[1]]
         job = RefineJob(Path(path), self._settings(), self.prompt.toPlainText().strip(), self._negative(),
                         self._next_seed(), self.use_template.isChecked(), self.use_image_models.isChecked(),
-                        self._out_dir_for(cid or None))
+                        self._out_dir_for(cids))
         self.worker.submit(job)
         self._track(job.id, "Upscale / refine", Path(path).name)
 
@@ -1816,19 +1909,32 @@ class MainWindow(QMainWindow):
         tmpl = self.raw.pos_template
         prompt, templated = _strip_template(src.positive, tmpl)
         loras = src.loras
-        char = self.characters_page.get(src.character)
-        outfit = char.outfit(src.outfit) if char else None
-        if char is not None:
-            prompt, loras = characters.strip_character(prompt, loras, char, outfit)
-        self._set_character(char.id if char else None, quiet=True)
-        if char is not None and char.outfits:
-            self._set_outfit(outfit.id if outfit else None)
-            if src.outfit and outfit is None:
-                self.statusBar().showMessage(f"{char.name} no longer has the outfit {src.outfit!r}", 8000)
+        recorded = src.group or ([(src.character, src.outfit)] if src.character else [])
+        found, notes = [], []  # (character, outfit, recorded outfit id)
+        for cid, oid in recorded:
+            char = self.characters_page.get(cid)
+            if char is None:
+                notes.append(f"character {cid!r} no longer exists")
+                continue
+            found.append((char, char.outfit(oid), oid))
+            if oid and char.outfit(oid) is None:
+                notes.append(f"{char.name} no longer has the outfit {oid!r}")
+        slots = [(c, o) for c, o, _ in found]
+        if slots:
+            prompt, loras = characters.strip_group(prompt, loras, slots)
+        self._set_character(None, quiet=True, slot=1)
+        for i in range(2):
+            self._set_character(found[i][0].id if i < len(found) else None, quiet=True, slot=i)
+        for i, (char, outfit, _) in enumerate(found[:2]):
+            if char.outfits:
+                self._set_outfit(outfit.id if outfit else None, slot=i)
+        if notes:
+            msg = "; ".join(notes)
+            self.statusBar().showMessage(msg[:1].upper() + msg[1:], 8000)
         self.prompt.setPlainText(prompt)
         neg = src.negative or ""
-        if char is not None:
-            neg = characters.strip_negative(neg, char, outfit)
+        if slots:
+            neg = characters.strip_group_negative(neg, slots)
         self.negative.setPlainText("" if templated and neg == (self.raw.neg_template or "").strip() else neg)
         self.use_template.setChecked(templated or not tmpl)
         if src.seed is not None:
@@ -1855,8 +1961,9 @@ class MainWindow(QMainWindow):
         finally:
             self._loading = False
         self._form_changed()
-        who = f" ({char.name})" if char else ""
-        self.statusBar().showMessage(f"Loaded settings from {Path(path).name}{who}", 5000)
+        who = f" ({characters.slots_title(slots)})" if slots else ""
+        if not notes:
+            self.statusBar().showMessage(f"Loaded settings from {Path(path).name}{who}", 5000)
 
     def open_image(self) -> None:
         files, _ = QFileDialog.getOpenFileNames(self, "Open image", str(self.out_dir),
@@ -2143,25 +2250,26 @@ class MainWindow(QMainWindow):
         self.loaders.append(loader)
         loader.start()
 
-    def _on_thumb(self, path: str, image: QImage, params: str, char: str, outfit: str) -> None:
+    def _on_thumb(self, path: str, image: QImage, params: str, slots: tuple) -> None:
         item = self.items.get(path)
         if item is None:
             self.trash_page.set_thumb(path, image)
             return
-        self._set_params(item, (params, char, outfit))
+        self._set_params(item, (params, slots))
         if not image.isNull():
             item.setData(QPixmap.fromImage(image), ThumbRole)
-        if self.gallery_char and char == self.gallery_char:
+        if self.gallery_char and any(cid == self.gallery_char for cid, _ in slots):
             self._update_counts()
 
     def _set_params(self, item: QStandardItem, info: tuple) -> None:
-        """``info``: (A1111 parameters text, character id, outfit id), as ``read_params`` returns them."""
-        params, char, outfit = info
+        """``info``: (A1111 parameters text, ((character id, outfit id or None), ...)), as
+        ``read_params`` returns them."""
+        params, slots = info
         path = item.data(PathRole)
         seed, badge = item_badges(path, params)
         item.setData(params, ParamsRole)
-        item.setData(char or None, CharacterRole)
-        item.setData(outfit or None if char else None, OutfitRole)
+        item.setData(tuple(cid for cid, _ in slots) or None, CharacterRole)
+        item.setData(tuple(oid for _, oid in slots) or None, OutfitRole)
         item.setData(seed, SeedRole)
         item.setData(badge, BadgeRole)
         first = params.strip().split("\n", 1)[0][:200] if params else ""
@@ -2270,13 +2378,17 @@ class MainWindow(QMainWindow):
             self.gallery_sub.setText(f"{text} · {self.out_dir}")
         else:
             mine = [self.history.index(row, 0) for row in range(n)
-                    if self.history.index(row, 0).data(CharacterRole) == c.id]
+                    if c.id in item_characters(self.history.index(row, 0))]
             text = f"{len(mine)} image{'s' if len(mine) != 1 else ''}"
+            group = sum(1 for idx in mine if len(item_characters(idx)) > 1)
+            if group:
+                text += f" · {group} with others"
             if self.gallery_outfit and c.outfits:
-                worn = sum(1 for idx in mine if (idx.data(OutfitRole) or characters.NO_OUTFIT) == self.gallery_outfit)
+                worn = sum(1 for idx in mine if (item_outfit(idx, c.id) or characters.NO_OUTFIT) == self.gallery_outfit)
                 o = c.outfit(self.gallery_outfit)
                 text += f" · {worn} {'in ' + o.name if o else 'with no outfit'}"
-            self.gallery_sub.setText(f"{text} · {c.output_dir()}")
+            where = str(c.output_dir()) + (f" + {characters.GROUP_DIR}/" if group else "")
+            self.gallery_sub.setText(f"{text} · {where}")
 
     # selection: one current image, mirrored in the filmstrip and the gallery grid (where
     # Ctrl / Shift+click select several around it)
@@ -2341,7 +2453,8 @@ class MainWindow(QMainWindow):
         params = image.text("parameters")
         item = self.items.get(path)
         if item is not None and item.data(ParamsRole) is None:
-            self._set_params(item, (params, image.text(characters.PNG_KEY), image.text(characters.OUTFIT_KEY)))
+            keys = (characters.PNG_KEY, characters.OUTFIT_KEY, characters.GROUP_KEY, characters.GROUP_OUTFITS_KEY)
+            self._set_params(item, (params, tuple(characters.read_group_text({k: image.text(k) for k in keys}))))
         pm = QPixmap.fromImage(image)
         for c in canvases:
             c.set_pixmap(pm, path)
@@ -2521,6 +2634,68 @@ class MainWindow(QMainWindow):
 
 
 # ====================================================================== helpers
+class _CharSlot:
+    """One character slot on the prompt card: the picker row and the outfit row under it.
+    Slot 0 is the character; slot 1 the second character of a group image."""
+
+    def __init__(self, win: "MainWindow", i: int) -> None:
+        self.i = i
+        second = i == 1
+        self.picker = QFrame()
+        self.picker.setObjectName("charPicker")
+        self.picker.setCursor(Qt.CursorShape.PointingHandCursor)
+        ph = QHBoxLayout(self.picker)
+        ph.setContentsMargins(8, 8, 6, 8)
+        ph.setSpacing(10)
+        self.avatar = QLabel()
+        self.avatar.setFixedSize(36, 44)
+        names = QVBoxLayout()
+        names.setSpacing(2)
+        self.name = label("No character", 13, "strong", QFont.Weight.DemiBold)
+        self.sub = ElidedLabel("")
+        self.sub.setFont(theme.font(11))
+        set_tone(self.sub, "muted")
+        names.addWidget(self.name)
+        names.addWidget(self.sub)
+        self.btn = icon_button("down", "Choose the second character" if second else "Choose a character",
+                               size=30, icon_size=16)
+        self.menu = QMenu(self.btn)
+        self.menu.aboutToShow.connect(lambda: win._fill_character_menu(i, self.menu))
+        self.btn.setMenu(self.menu)
+        self.btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.btn.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
+        self.clear = icon_button("x", "Remove the second character" if second else "No character",
+                                 size=30, icon_size=14)
+        self.clear.clicked.connect(lambda: win._set_character(None, slot=i))
+        ph.addWidget(self.avatar)
+        ph.addLayout(names, 1)
+        ph.addWidget(self.btn)
+        ph.addWidget(self.clear)
+        self.picker.mousePressEvent = lambda _e: self.btn.showMenu()
+
+        # the slot character's outfit
+        self.outfit_row = QWidget()
+        orow = QHBoxLayout(self.outfit_row)
+        orow.setContentsMargins(0, 0, 0, 0)
+        orow.setSpacing(8)
+        shirt = QLabel()
+        shirt.setPixmap(theme.pixmap("shirt", theme.TEXT3, 16))
+        shirt.setToolTip("Outfit")
+        self.outfit_combo = win._combo()
+        self.outfit_combo.setAccessibleName("Second character's outfit" if second else "Outfit")
+        self.outfit_combo.activated.connect(lambda _i: win._outfit_chosen(i))
+        orow.addWidget(shirt)
+        orow.addWidget(self.outfit_combo, 1)
+        self.outfit_row.hide()
+
+
+def _hline() -> QFrame:
+    line = QFrame()
+    line.setFixedHeight(1)
+    line.setStyleSheet(f"background: {theme.DIVIDER}; border: none;")
+    return line
+
+
 def _rounded(pm: QPixmap, w: int, h: int, radius: float) -> QPixmap:
     """``pm`` cover-cropped to w×h with rounded corners."""
     out = QPixmap(w * 2, h * 2)
