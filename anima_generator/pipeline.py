@@ -31,26 +31,31 @@ class Source:
     seed: Optional[int]
     model: Optional[tuple]   # (folder or None, name)
     loras: Optional[list]    # [(name, strength)]; None if the image says nothing
-    character: Optional[str] = None  # character id stored in the image (``characters.PNG_KEY``)
-    outfit: Optional[str] = None     # outfit id stored in the image (``characters.OUTFIT_KEY``)
+    character: Optional[str] = None  # character id of a solo image (``characters.PNG_KEY``)
+    outfit: Optional[str] = None     # its outfit id (``characters.OUTFIT_KEY``)
+    group: Optional[List[Tuple[str, Optional[str]]]] = None  # a group image: (character id, outfit id) per slot
 
     def text(self) -> Optional[Dict[str, str]]:
         """The character/outfit text chunks to copy to an image made from this one."""
+        if self.group:
+            from .characters import group_chunks
+            return group_chunks(self.group)
         return {k: v for k, v in (("character", self.character), ("outfit", self.outfit)) if v} or None
 
 
 def load_source(path: Path) -> Source:
     """Open an image and read the generation info stored in it (``params_from_image``)."""
     from PIL import Image
+    from .characters import read_group_text
     from .metadata import params_from_image
     path = Path(path)
     img = Image.open(path)
     img.load()
     p = params_from_image(img)
-    char, outfit = img.info.get("character"), img.info.get("outfit")
+    slots = read_group_text(img.info)
+    char, outfit = slots[0] if len(slots) == 1 else (None, None)
     return Source(path, img, p["positive"], p["negative"], p["seed"], p["model"], p["loras"],
-                  char if isinstance(char, str) and char else None,
-                  outfit if isinstance(outfit, str) and outfit and char else None)
+                  char, outfit, slots if len(slots) > 1 else None)
 
 
 def inherit(settings: Settings, src: Source, keep_model: bool = False, keep_loras: bool = False,

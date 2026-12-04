@@ -694,8 +694,18 @@ def group_png_text(slots: List[Slot]) -> Optional[dict]:
     ``characters`` / ``outfits`` chunks (None with no character)."""
     if len(slots) < 2:
         return png_text(*slots[0]) if slots else None
-    return {GROUP_KEY: ",".join(char.id for char, _ in slots),
-            GROUP_OUTFITS_KEY: ",".join(outfit.id if outfit else NO_OUTFIT for _, outfit in slots)}
+    return group_chunks([(char.id, outfit.id if outfit else None) for char, outfit in slots])
+
+
+def group_chunks(ids: List[Tuple[str, Optional[str]]]) -> dict:
+    """The ``characters`` / ``outfits`` chunks for (character id, outfit id or None) pairs."""
+    return {GROUP_KEY: ",".join(cid for cid, _ in ids),
+            GROUP_OUTFITS_KEY: ",".join(oid or NO_OUTFIT for _, oid in ids)}
+
+
+def group_lora_scale(s: Settings) -> float:
+    """``[CHARACTERS] group_lora_scale``, else ``GROUP_LORA_SCALE`` (never below 0)."""
+    return GROUP_LORA_SCALE if s.group_lora_scale is None else max(0.0, s.group_lora_scale)
 
 
 def _bare(name: str) -> bool:
