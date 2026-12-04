@@ -41,6 +41,17 @@ Generating with a character (``compose``): the prompt is the character's prompt,
 outfit's, then the scene prompt, then the config's quality template; the character's and
 then the outfit's negative are added to the negative; the character's and then the outfit's
 LoRAs go first in the LoRA chain.
+
+Two characters in one image (``compose_group``, at most ``MAX_SLOTS``): each slot is a
+character and the outfit it wears. The prompt is a count tag, then each character's clause
+(its prompt and its outfit's), then the scene. The count tag is summed from each clause's
+leading count tag, which is removed from the clause (``1girl`` + ``1boy`` gives ``1girl, 1boy``,
+``1girl`` + ``1girl`` gives ``2girls``); ``solo`` is dropped. Both characters' negatives are
+added, except tags the other character's clause asks for. Each character's LoRAs go first, in
+slot order, scaled by ``lora_scale`` when both characters bring some. Group images record
+the ids in slot order (PNG text chunks ``characters`` and ``outfits``, ``none`` for no outfit)
+instead of ``character`` / ``outfit``, and are saved in ``_groups/output/`` in the characters
+folder (``group_output_dir``), shared by all characters.
 """
 
 from __future__ import annotations
@@ -65,6 +76,11 @@ COVER = "cover"           # stored cover: cover.jpg (or .png / .webp) in the cha
 OUTPUT = "output"         # images generated with the character
 COVER_SIZE = 768          # covers are stored at most this many pixels on the long side
 _COVER_SUFFIXES = (".jpg", ".png", ".webp")
+GROUP_KEY = "characters"  # PNG text chunk of a group image: character ids in slot order, comma-separated
+GROUP_OUTFITS_KEY = "outfits"  # ... and the outfit ids by position (NO_OUTFIT for none)
+GROUP_DIR = "_groups"     # in the characters folder: group images go in its output/ (no slug starts with "_")
+MAX_SLOTS = 2             # characters in one image
+GROUP_LORA_SCALE = 0.8    # default scale of the characters' LoRAs when both bring some
 
 
 @dataclass
@@ -168,8 +184,14 @@ def output_dir(folder: Path, cid: Optional[str]) -> Optional[Path]:
     return d / OUTPUT if (d / FILE).is_file() else None
 
 
+def group_output_dir(folder: Path) -> Path:
+    """Where images with two characters go (created when the first one is saved)."""
+    return Path(folder) / GROUP_DIR / OUTPUT
+
+
 def output_dirs(folder: Path) -> List[Path]:
-    """Every output folder in the characters folder, including those of deleted characters."""
+    """Every output folder in the characters folder, including those of deleted characters
+    and the group folder."""
     return sorted(p for p in Path(folder).glob(f"*/{OUTPUT}") if p.is_dir())
 
 
@@ -470,6 +492,239 @@ def png_text(char: Optional[Character], outfit: Optional[Outfit] = None) -> Opti
     if char is None:
         return None
     return {PNG_KEY: char.id, **({OUTFIT_KEY: outfit.id} if outfit else {})}
+
+
+# ------------------------------------------------------------------ two characters
+Slot = Tuple[Character, Optional[Outfit]]  # a character in a group image and the outfit it wears
+
+_COUNT_RE = re.compile(r"^(\d+)\+?\s*(girl|boy|other)s?$", re.IGNORECASE)
+_COUNT_KINDS = ("girl", "boy", "other")  # Danbooru order
+
+
+def split_tags(text: Optional[str]) -> List[str]:
+    """The comma-separated tags in ``text``, stripped; commas inside brackets (weights such
+    as ``(red eyes, glowing:1.2)``) don't split."""
+    tags, depth, cur = [], 0, []
+    for ch in text or "":
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(depth - 1, 0)
+        if ch == "," and depth == 0:
+            tags.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    tags.append("".join(cur))
+    return [t.strip() for t in tags if t.strip()]
+
+
+def _tag_key(tag: str) -> str:
+    return " ".join(tag.lower().replace("_", " ").split())
+
+
+def split_count(clause: str) -> Tuple[dict, str]:
+    """A clause's leading count tag as ``{kind: n}`` ({} if it has none) and the clause
+    without it and without ``solo``."""
+    tags = split_tags(clause)
+    counts = {}
+    m = _COUNT_RE.match(tags[0]) if tags else None
+    if m:
+        counts[m.group(2).lower()] = int(m.group(1))
+        tags = tags[1:]
+    return counts, ", ".join(t for t in tags if _tag_key(t) != "solo")
+
+
+def count_tag(counts: dict) -> str:
+    """``{"girl": 2, "boy": 1}`` -> ``"2girls, 1boy"`` (Danbooru order; empty for none)."""
+    return ", ".join(f"{n}{kind}" if n == 1 else f"{n}{kind}s"
+                     for kind in _COUNT_KINDS for n in [counts.get(kind, 0)] if n > 0)
+
+
+def _clause(char: Character, outfit: Optional[Outfit]) -> str:
+    return join_tags(char.prompt, outfit.prompt if outfit else None)
+
+
+def group_prefix(slots: List[Slot]) -> str:
+    """What ``compose_group`` puts before the scene: the count tag, then each clause."""
+    counts, clauses = {}, []
+    for char, outfit in slots:
+        c, rest = split_count(_clause(char, outfit))
+        for kind, n in c.items():
+            counts[kind] = counts.get(kind, 0) + n
+        clauses.append(rest)
+    return join_tags(count_tag(counts), *clauses)
+
+
+def group_negative(slots: List[Slot]) -> str:
+    """The negatives the characters (and outfits) add, in slot order, deduped, without tags
+    another slot's clause asks for (one's ``blonde hair`` must not fight the other being blonde)."""
+    out, seen = [], set()
+    for i, (char, outfit) in enumerate(slots):
+        wanted = {_tag_key(t) for j, (c, o) in enumerate(slots) if j != i for t in split_tags(_clause(c, o))}
+        for tag in split_tags(join_tags(char.negative, outfit.negative if outfit else None)):
+            key = _tag_key(tag)
+            if key not in wanted and key not in seen:
+                seen.add(key)
+                out.append(tag)
+    return ", ".join(out)
+
+
+def group_loras(slots: List[Slot], lora_scale: float = GROUP_LORA_SCALE) -> List[Lora]:
+    """Each slot's own LoRAs (character, then outfit), in slot order; one already in an
+    earlier slot keeps that strength. Scaled by ``lora_scale`` when two slots bring LoRAs."""
+    own = [_own_loras(char, outfit) for char, outfit in slots]
+    scale = lora_scale if sum(1 for o in own if o) > 1 else 1.0
+    out, seen = [], set()
+    for loras in own:
+        for name, strength in loras:
+            if _lora_key(name) not in seen:
+                seen.add(_lora_key(name))
+                out.append((name, round(strength * scale, 3)))
+    return out
+
+
+def _check_slots(slots: List[Slot]) -> None:
+    if len(slots) > MAX_SLOTS:
+        raise ValueError(f"at most {MAX_SLOTS} characters in one image")
+    ids = [char.id for char, _ in slots]
+    if len(set(ids)) != len(ids):
+        raise ValueError("the same character can't be in two slots")
+
+
+def compose_group(s: Settings, slots: List[Slot], prompt: str, negative: Optional[str],
+                  workflow_loras: Optional[List[Lora]] = None,
+                  lora_scale: float = GROUP_LORA_SCALE) -> Tuple[Settings, str, Optional[str]]:
+    """``compose`` for up to ``MAX_SLOTS`` characters (one slot: exactly ``compose``)."""
+    _check_slots(slots)
+    if len(slots) < 2:
+        char, outfit = slots[0] if slots else (None, None)
+        return compose(s, char, prompt, negative, workflow_loras, outfit)
+    prompt = join_tags(group_prefix(slots), prompt)
+    extra = group_negative(slots)
+    if extra:
+        negative = join_tags(negative if negative is not None else s.neg_template, extra)
+    front = group_loras(slots, lora_scale)
+    if front:
+        base = s.loras if s.loras is not None else list(workflow_loras or [])
+        mine = {_lora_key(n) for n, _ in front}
+        s = dataclasses.replace(s, loras=front + [l for l in base if _lora_key(l[0]) not in mine])
+    return s, prompt, negative
+
+
+def _without_outfits(slots: List[Slot]) -> List[Slot]:
+    return [(char, None) for char, _ in slots]
+
+
+def strip_group(prompt: str, loras: Optional[List[Lora]],
+                slots: List[Slot]) -> Tuple[str, Optional[List[Lora]]]:
+    """Undo ``compose_group``: (scene prompt, other LoRAs). Like ``strip_character`` it
+    relies on the current prompts; if an outfit's was edited, it tries the prefix without
+    outfits. With an edited character prompt, the prefix stays in the scene."""
+    if len(slots) < 2:
+        return strip_character(prompt, loras, *slots[0]) if slots else (prompt, loras)
+    prefix = group_prefix(slots)
+    if prefix and prompt.startswith(prefix):
+        prompt = _after(prompt, len(prefix))
+    else:
+        prompt = _strip_bases(prompt, slots)
+    mine = {_lora_key(n) for char, outfit in slots for n, _ in _own_loras(char, outfit)}
+    if loras is not None and mine:
+        loras = [l for l in loras if _lora_key(l[0]) not in mine]
+    return prompt, loras
+
+
+def _after(text: str, i: int) -> str:
+    return text[i:].lstrip().lstrip(",").lstrip()
+
+
+def _strip_bases(prompt: str, slots: List[Slot]) -> str:
+    """``strip_group``'s fallback when an outfit prompt changed: strip the count tag and
+    each character's base prompt in order, dropping whatever sits between them (the old
+    outfit text). Text after the last base prompt stays: the last outfit's old text can't be
+    told from the scene. Unchanged if a base prompt isn't found."""
+    counts, bases = {}, []
+    for char, _ in slots:
+        c, base = split_count(char.prompt)
+        for kind, n in c.items():
+            counts[kind] = counts.get(kind, 0) + n
+        bases.append(base)
+    rest = prompt
+    tag = count_tag(counts)
+    if tag and rest.startswith(tag):
+        rest = _after(rest, len(tag))
+    for i, base in enumerate(bases):
+        if not base:
+            continue
+        at = _find_tags(rest, base, anywhere=i > 0)
+        if at < 0:
+            return prompt
+        rest = _after(rest, at + len(base))
+    return rest
+
+
+def _find_tags(text: str, tags: str, anywhere: bool) -> int:
+    """Where ``tags`` starts in ``text`` on whole tags (at the start, or with ``anywhere``
+    after a ``", "``), else -1."""
+    def whole(at: int) -> bool:
+        end = at + len(tags)
+        return end == len(text) or text[end] == ","
+    if text.startswith(tags) and whole(0):
+        return 0
+    at = text.find(", " + tags) if anywhere else -1
+    while at >= 0:
+        if whole(at + 2):
+            return at + 2
+        at = text.find(", " + tags, at + 1)
+    return -1
+
+
+def strip_group_negative(negative: str, slots: List[Slot]) -> str:
+    """Undo ``compose_group`` on a stored negative."""
+    if len(slots) < 2:
+        return strip_negative(negative, *slots[0]) if slots else negative
+    for extra in (group_negative(slots), group_negative(_without_outfits(slots))):
+        if extra and negative.endswith(extra):
+            return negative[:-len(extra)].rstrip().rstrip(",").rstrip()
+    return negative
+
+
+def group_png_text(slots: List[Slot]) -> Optional[dict]:
+    """The PNG text chunks recording the slots: ``png_text`` for one character, else the
+    ``characters`` / ``outfits`` chunks (None with no character)."""
+    if len(slots) < 2:
+        return png_text(*slots[0]) if slots else None
+    return {GROUP_KEY: ",".join(char.id for char, _ in slots),
+            GROUP_OUTFITS_KEY: ",".join(outfit.id if outfit else NO_OUTFIT for _, outfit in slots)}
+
+
+def _bare(name: str) -> bool:
+    """A plain folder or outfit name, safe to join to a path (ids come from images)."""
+    return bool(name) and name == Path(name).name and not name.startswith(".")
+
+
+def read_group_text(text: dict) -> List[Tuple[str, Optional[str]]]:
+    """(character id, outfit id or None) per slot recorded in an image's text chunks: the
+    group chunks, else the solo ``character`` / ``outfit``. Ids that aren't bare names are
+    dropped; an empty list if there's no character."""
+    group = text.get(GROUP_KEY)
+    if isinstance(group, str) and group.strip():
+        cids = [c.strip() for c in group.split(",")]
+        raw = text.get(GROUP_OUTFITS_KEY)
+        oids = [o.strip() for o in raw.split(",")] if isinstance(raw, str) else []
+        oids += [""] * (len(cids) - len(oids))
+        return [(c, o if _bare(o) and o != NO_OUTFIT else None)
+                for c, o in zip(cids, oids) if _bare(c)][:MAX_SLOTS]
+    cid, oid = text.get(PNG_KEY), text.get(OUTFIT_KEY)
+    if isinstance(cid, str) and _bare(cid.strip()):
+        oid = oid.strip() if isinstance(oid, str) else ""
+        return [(cid.strip(), oid if _bare(oid) and oid != NO_OUTFIT else None)]
+    return []
+
+
+def slots_title(slots: List[Slot]) -> str:
+    """``Nyx (Courier) + Vex``: the slots for queue titles and log lines."""
+    return " + ".join(f"{c.name} ({o.name})" if o else c.name for c, o in slots)
 
 
 def describe(char: Character) -> str:
