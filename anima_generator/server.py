@@ -422,6 +422,22 @@ class Broadcaster:
             except RuntimeError:  # loop closing
                 pass
 
+    def drop_device(self, device_id: str) -> None:
+        """From any thread: close the event sockets of a device that was just unpaired (code 4001)."""
+        loop = self.loop
+        if loop is None or loop.is_closed():
+            return
+
+        def drop() -> None:
+            for c in list(self.clients):
+                if c.device.get("id") == device_id:
+                    self.clients.discard(c)
+                    asyncio.ensure_future(c.ws.close(code=4001, message=b"unpaired"))
+        try:
+            loop.call_soon_threadsafe(drop)
+        except RuntimeError:  # loop closed meanwhile
+            pass
+
     def _fan_out(self, msg: dict) -> None:
         for c in list(self.clients):
             if c.queue.full():  # too far behind: drop it; it reconnects and catches up
@@ -1003,10 +1019,63 @@ def pairing_link(host: str, port: int, code: str, fingerprint: str) -> str:
     return f"anima://pair?h={host}&p={port}&c={code.replace('-', '')}&f={fingerprint}"
 
 
-def qr_text(data: str) -> Optional[str]:
-    """``data`` as a QR code drawn with text, if ``segno`` is installed (else None)."""
+def _use_deps() -> None:
     if str(DEPS) not in sys.path and DEPS.is_dir():
         sys.path.append(str(DEPS))
+
+
+SERVICE_TYPE = "_anima._tcp.local."
+
+
+class Advertiser:
+    """Announces the server on the local network (mDNS / DNS-SD, ``_anima._tcp``) so a paired
+    phone finds it again after the PC's address changes. The TXT record carries the API version
+    and the certificate fingerprint, which the phone matches against the one it pinned. Does
+    nothing (logs once) without the ``zeroconf`` package."""
+
+    def __init__(self) -> None:
+        self._zc = None
+        self._info = None
+
+    def start(self, addresses: List[str], port: int, fingerprint: str, name: str) -> bool:
+        addrs = [a for a in addresses if a and not a.startswith("127.") and a not in ("0.0.0.0", "::", "localhost")]
+        if not addrs:
+            return False
+        _use_deps()
+        try:
+            from zeroconf import ServiceInfo, Zeroconf
+        except ImportError:
+            logging.info("not announcing on the network: the zeroconf package isn't installed "
+                         "(<engine python> -m pip install --target deps zeroconf)")
+            return False
+        label = "".join(ch if ch.isalnum() or ch in "-_ " else "-" for ch in name)[:50] or "anima-generator"
+        try:
+            self._info = ServiceInfo(SERVICE_TYPE, f"{label}.{SERVICE_TYPE}", port=port,
+                                     addresses=[socket.inet_aton(a) for a in addrs],
+                                     properties={"api": str(API_VERSION), "fp": fingerprint})
+            self._zc = Zeroconf(interfaces=addrs)
+            self._zc.register_service(self._info, allow_name_change=True)
+        except Exception:
+            logging.exception("announcing the server on the network failed")
+            self.stop()
+            return False
+        return True
+
+    def stop(self) -> None:
+        zc, info, self._zc, self._info = self._zc, self._info, None, None
+        if zc is None:
+            return
+        try:
+            if info is not None:
+                zc.unregister_service(info)
+        except Exception:
+            pass
+        zc.close()
+
+
+def qr_text(data: str) -> Optional[str]:
+    """``data`` as a QR code drawn with text, if ``segno`` is installed (else None)."""
+    _use_deps()
     try:
         import segno
     except ImportError:
@@ -1035,14 +1104,19 @@ class Server:
         self._thread: Optional[threading.Thread] = None
         self._started = threading.Event()
         self._error: Optional[BaseException] = None
+        self.advertiser = Advertiser()
 
     def start(self) -> None:
-        """Start listening; raises (e.g. OSError: port in use) if it can't."""
+        """Start listening; raises (e.g. OSError: port in use) if it can't. Then announce it on the
+        network (in the background: that takes a moment and is optional)."""
         self._thread = threading.Thread(target=self._run, name="phone-server", daemon=True)
         self._thread.start()
         self._started.wait()
         if self._error is not None:
             raise self._error
+        self._announce = threading.Thread(target=self.advertiser.start, name="mdns-announce", daemon=True,
+                                          args=(self.hosts, self.port, self.fingerprint, socket.gethostname()))
+        self._announce.start()
 
     def _run(self) -> None:
         import ssl
@@ -1080,12 +1154,22 @@ class Server:
             return []
         return [c.device.get("name", "?") for c in list(self.app["broadcaster"].clients)]
 
+    def revoke(self, device_id: str) -> bool:
+        """Unpair a device: its token stops working and its open event sockets close now."""
+        ok = self.devices.revoke(device_id)
+        if self.app is not None:
+            self.app["broadcaster"].drop_device(device_id)
+        return ok
+
     def connected_ids(self) -> set:
         if self.app is None:
             return set()
         return {c.device.get("id") for c in list(self.app["broadcaster"].clients)}
 
     def stop(self) -> None:
+        if getattr(self, "_announce", None) is not None:
+            self._announce.join(10)  # so it can't announce after the goodbye below
+        self.advertiser.stop()
         if self._loop is not None and self._loop.is_running():
             self._loop.call_soon_threadsafe(self._loop.stop)
         if self._thread is not None:

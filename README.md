@@ -300,6 +300,10 @@ at a time on a GPU with little VRAM, since each loads the models.
   `<your [ENGINE] python> -m pip install --target deps segno`; without it `--serve` prints the link and code only).
   A code works once, for 10 minutes (New code in the dialog, Enter with `--serve`). Each paired device gets its
   own token; only a hash of it is stored.
+- **Found on the network:** while it runs, the server announces itself over mDNS (`_anima._tcp`, with its
+  certificate fingerprint), so the phone lists it and finds it again when the PC's address changes. Needs
+  `zeroconf`: `<your [ENGINE] python> -m pip install --target deps zeroconf`; without it, pairing and
+  connecting by address still work.
 - The certificate, key and paired devices live in `~/.config/anima-generator/server/`, never in the project.
   Delete `devices.json` there to unpair everything.
 - The API is described at the top of `anima_generator/server.py` (`/api/v1/...`).

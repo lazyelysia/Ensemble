@@ -127,7 +127,7 @@ class PhoneHost(QObject):
 
     def unpair(self, device_id: str) -> None:
         if self.server is not None:
-            self.server.devices.revoke(device_id)
+            self.server.revoke(device_id)
             self.changed.emit()
 
 
