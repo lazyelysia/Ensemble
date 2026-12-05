@@ -334,3 +334,28 @@ def params_from_image(img) -> Dict[str, Any]:
     if m:
         out["seed"] = int(m.group(1))
     return out
+
+
+# ------------------------------------------------------------------ reading A1111 text
+def parse_parameters(text: Optional[str]) -> dict:
+    """Split A1111 ``parameters`` text into positive (without ``<lora:>`` tags), negative,
+    loras ``[(name, strength)]`` and the ``details`` line as a dict."""
+    out: dict = {"positive": None, "negative": None, "loras": [], "details": {}}
+    if not text or not text.strip():
+        return out
+    lines = text.strip().split("\n")
+    details = lines.pop() if lines and lines[-1].startswith("Steps: ") else ""
+    neg_at = next((i for i, line in enumerate(lines) if line.startswith("Negative prompt: ")), None)
+    pos = "\n".join(lines if neg_at is None else lines[:neg_at])
+    out["loras"] = [(n.strip(), float(w)) for n, w in re.findall(r"<lora:([^:>]+):(-?\d+(?:\.\d+)?)>", pos)]
+    out["positive"] = re.sub(r"\s*<lora:[^>]+>", "", pos).strip() or None
+    if neg_at is not None:
+        out["negative"] = "\n".join(lines[neg_at:])[len("Negative prompt: "):].strip() or None
+    details = details.split(", Hashes: ", 1)[0]
+    for m in re.finditer(r'(?:^|, )([A-Za-z][\w ]*?): ("(?:[^"\\]|\\.)*"|[^,]*)', details):
+        out["details"][m.group(1)] = m.group(2).strip().strip('"')
+    return out
+
+
+def is_refined(path: str, details: dict) -> bool:
+    return "Denoising strength" in details or re.search(r"_up(-\d+)?$", Path(path).stem) is not None

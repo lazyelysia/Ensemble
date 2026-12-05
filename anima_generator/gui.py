@@ -1,10 +1,13 @@
 """PySide6 GUI: a character studio around the CLI's generation pipeline.
 
-The ``Engine`` lives on a worker thread for the life of the window, so models stay
-loaded between generations. Jobs are queued; Cancel interrupts the running one
-through ``Engine.interrupt()`` and drops the queue. Each job is built the same way
-as in generate.py: settings -> ``characters.compose`` -> ``resolve_names`` ->
-``populate`` -> ``Engine.generate`` -> ``pipeline.save_images``.
+The window is a front end on ``service``, the Qt-free core: ``service.JobRunner`` owns the
+``Engine`` and runs on a worker thread (``Worker``, a thin Qt adapter) for the life of the
+window, so models stay loaded between generations. Jobs are queued; Cancel interrupts the
+running one through ``Engine.interrupt()`` and drops the queue. Each job is built the same way
+as in generate.py: settings -> ``characters.compose`` -> ``resolve_names`` -> ``populate`` ->
+``Engine.generate`` -> ``pipeline.save_images``. ``service.Library`` is the only writer of the
+trash, characters, LoRA packs and the config file; the window's views follow its events
+(``LibraryEvents``), so a change made elsewhere through it (a phone) shows up the same way.
 
 The config file is the form's storage: the form shows its values (a value it leaves
 unset shows the workflow's), and every change is written back into it in place
@@ -31,18 +34,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import logging
-import queue
 import random
 import re
 import shutil
 import sys
-import threading
-import time
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-from PySide6.QtCore import (QFileSystemWatcher, QItemSelectionModel, QModelIndex, QRectF, QRegularExpression,
+from PySide6.QtCore import (QFileSystemWatcher, QItemSelectionModel, QModelIndex, QObject, QRectF, QRegularExpression,
                             QSettings, QSize, Qt, QThread, QTimer, QUrl, Signal)
 from PySide6.QtGui import (QAction, QDesktopServices, QFont, QGuiApplication, QImage, QImageReader, QKeySequence,
                            QPainter, QPainterPath, QPixmap, QRegularExpressionValidator, QStandardItem,
@@ -54,79 +53,41 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 
 from . import characters, lorapacks, theme
 from .characters import Character, Outfit
-from .engine import Engine, WorkflowError, find_comfy_dir
+from .engine import Engine, find_comfy_dir
 from .gui_lorapacks import PackMenu
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
-from .pipeline import copy_workflow, find_installed, inherit, load_source, save_images, stamp
-from .settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, PROJECT_DIR, Settings, config_path,
-                       effective_settings, load_settings, merge_chain, missing_models, populate, resolve_names,
-                       split_chain, update_config)
+from .pipeline import find_installed, load_source
+from .settings import (PROJECT_DIR, Settings, config_path, effective_settings, load_settings, merge_chain,
+                       split_chain)
 from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, OutfitRole, DetailsPanel, ElidedLabel, HistoryFilter,
                       ImageCanvas, Lightbox, LoraChain, ParamsRole, PathRole, ProgressCard, SeedRole, Stepper, Switch,
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
+from .service import (FORM_FIELDS, IMAGE_SUFFIXES, MAX_SEED, GenerateJob, JobRunner, Library, RefineJob,
+                      read_params)
 from .trash import Trash
-from .workflow import get_loras, load_workflow
 
 APP_NAME = "anima-generator"
 PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
-# Settings fields the Generate form edits (and saves to the config file).
-FORM_FIELDS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "width", "height", "steps", "cfg", "sampler", "scheduler",
-               "upscale_by", "upscale_model", "denoise", "ref_steps")
-NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "sampler", "scheduler", "upscale_model")  # combos, filled on ready
+# Form fields (service.FORM_FIELDS) that are combos, filled once ComfyUI has listed the files.
+NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "sampler", "scheduler", "upscale_model")
 THUMB = 256          # size thumbnails are loaded at (short side; sharp up to the gallery's top zoom)
 HISTORY_LIMIT = 300  # newest images loaded from each folder at startup
-IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
-MAX_SEED = 2**32 - 1
 ASPECTS = (("1:1", 1024, 1024), ("7:9", 896, 1152), ("2:3", 832, 1216), ("16:9", 1344, 768))
 
 
-# ====================================================================== jobs
-@dataclass
-class GenerateJob:
-    """txt2img ``count`` images with consecutive seeds, each optionally upscaled."""
-    settings: Settings  # form values, names not resolved yet
-    prompt: str
-    negative: Optional[str]
-    seed: int
-    count: int
-    use_template: bool
-    upscale: bool
-    out_dir: Path
-    character: Optional[Character] = None
-    outfit: Optional[Outfit] = None
-    id: int = 0
-
-
-@dataclass
-class RefineJob:
-    """Upscale + refine an existing image. Its stored prompt, negative and seed are used
-    (else the form's), and with ``use_image_models`` its model and LoRAs as well."""
-    path: Path
-    settings: Settings
-    prompt: str
-    negative: Optional[str]
-    seed: int
-    use_template: bool
-    use_image_models: bool
-    out_dir: Path
-    id: int = 0
-
-
-class _Cancelled(Exception):
-    pass
-
-
+# ====================================================================== worker
 class Worker(QThread):
-    """Owns the Engine. Starts ComfyUI, then runs queued jobs until ``stop()``."""
+    """Qt adapter on ``service.JobRunner`` (which owns the Engine): runs it on this thread and
+    re-emits its events as Qt signals, queued to the window."""
 
     ready = Signal(dict)            # name lists: models, loras, vaes, text_encoders, upscalers, samplers, schedulers
     lists_refreshed = Signal(dict)  # the same, after refresh_lists() ({} if the rescan failed)
     start_failed = Signal(str)
     state = Signal(bool, int)       # busy, jobs waiting
-    job_started = Signal(int)       # job id
+    job_started = Signal(str)       # job id
     status = Signal(str)
     progress = Signal(int, int)     # value, max (max 0: busy indicator)
     image_ready = Signal(str, QImage)
@@ -136,184 +97,66 @@ class Worker(QThread):
 
     def __init__(self, comfy_dir: Optional[str], verbose: bool = False, fast_disk: bool = False) -> None:
         super().__init__()
-        self.engine = Engine(comfy_dir, verbose=verbose, fast_disk=fast_disk)
-        self._queue: "queue.Queue" = queue.Queue()
-        self._next_id = 1
-        self._cancel_below = 0   # jobs with an id below this are cancelled
-        self._current: Optional[int] = None
-        self._label = ""
-        self._node = ""
+        self.runner = JobRunner(Engine(comfy_dir, verbose=verbose, fast_disk=fast_disk))
+        self.engine = self.runner.engine
+        self.runner.events.subscribe(self._relay)
 
-    # ---------------------------------------------------------- GUI thread
-    def submit(self, job) -> None:
-        job.id = self._next_id
-        self._next_id += 1
-        self._queue.put(job)
-        self.state.emit(self._current is not None, self._queue.qsize())
+    def submit(self, job) -> str:
+        return self.runner.submit(job)
 
     def cancel(self) -> None:
         """Cancel the running job and everything queued."""
-        self._cancel_below = self._next_id
-        self._drain()
-        if self._current is not None:
-            self.engine.interrupt()  # only once started: interrupt() imports ComfyUI
-        self.state.emit(self._current is not None, 0)
+        self.runner.cancel()
 
     def stop(self) -> None:
-        self.cancel()
-        self._queue.put(None)
+        self.runner.stop()
 
     def refresh_lists(self) -> None:
-        """Rescan the model folders on a short-lived thread (the worker may be busy with a job)
-        and emit ``lists_refreshed``."""
-        def scan() -> None:
-            try:
-                self.engine.rescan()
-                self.lists_refreshed.emit(self._lists())
-            except Exception as ex:
-                logging.exception("rescanning the model folders failed")
-                self.error.emit(f"Could not refresh the model lists: {type(ex).__name__}: {ex}", "")
-                self.lists_refreshed.emit({})
-        threading.Thread(target=scan, name="rescan-models", daemon=True).start()
+        self.runner.refresh_lists()
 
-    def _lists(self) -> dict:
-        e = self.engine
-        return {
-            "models": e.list_models("diffusion_models"), "loras": e.list_models("loras"),
-            "vaes": e.list_models("vae"), "text_encoders": e.list_models("text_encoders"),
-            "upscalers": e.list_models("upscale_models"),
-            "samplers": e.samplers(), "schedulers": e.schedulers(),
-        }
-
-    def _drain(self) -> None:
-        try:
-            while True:
-                if self._queue.get_nowait() is None:
-                    self._queue.put(None)
-                    return
-        except queue.Empty:
-            pass
-
-    # ---------------------------------------------------------- worker thread
     def run(self) -> None:
-        try:
-            t0 = time.perf_counter()
-            self.status.emit("Starting ComfyUI…")
-            self.engine.start()
-            self.ready.emit(self._lists())
-            self.status.emit(f"ComfyUI ready · started in {time.perf_counter() - t0:.1f} s")
-        except Exception as ex:
-            logging.exception("ComfyUI failed to start")
-            self.start_failed.emit(f"{type(ex).__name__}: {ex}")
-            return
-        try:
-            while True:
-                job = self._queue.get()
-                if job is None:
-                    break
-                if job.id < self._cancel_below:
-                    continue
-                self._current = job.id
-                self.job_started.emit(job.id)
-                self.state.emit(True, self._queue.qsize())
-                t0 = time.perf_counter()
-                try:
-                    n = self._run_generate(job) if isinstance(job, GenerateJob) else self._run_refine(job)
-                    self.job_finished.emit(f"Done: {n} image{'s' if n != 1 else ''} in "
-                                           f"{time.perf_counter() - t0:.1f} s")
-                except _Cancelled:
-                    self.job_finished.emit("Cancelled")
-                except WorkflowError as ex:
-                    if job.id < self._cancel_below:
-                        self.job_finished.emit("Cancelled")
-                    else:
-                        msg = str(ex)
-                        self.error.emit(msg.split("\n", 1)[0], msg)
-                        self.job_finished.emit("Failed")
-                except Exception as ex:
-                    logging.exception("job failed")
-                    self.error.emit(f"{type(ex).__name__}: {ex}", "")
-                    self.job_finished.emit("Failed")
-                finally:
-                    self._current = None
-                    self.progress.emit(0, 1)
-                    self.state.emit(False, self._queue.qsize())
-        finally:
-            self.engine.shutdown()
+        self.runner.run()
 
-    def _check(self, job) -> None:
-        if job.id < self._cancel_below:
-            raise _Cancelled()
+    def _relay(self, ev: dict) -> None:
+        """Runs on the thread that caused the event (the image converts there, off the window's thread)."""
+        t = ev["type"]
+        if t == "ready":
+            self.ready.emit(ev["lists"])
+        elif t == "lists_refreshed":
+            self.lists_refreshed.emit(ev["lists"])
+        elif t == "start_failed":
+            self.start_failed.emit(ev["message"])
+        elif t == "state":
+            self.state.emit(ev["busy"], ev["waiting"])
+        elif t == "job_started":
+            self.job_started.emit(ev["job"].id)
+        elif t == "status":
+            self.status.emit(ev["text"])
+        elif t == "progress":
+            self.progress.emit(ev["value"], ev["max"])
+        elif t == "image_saved":
+            self.image_ready.emit(str(ev["path"]), pil_to_qimage(ev["image"]))
+        elif t == "warning":
+            self.warning.emit(ev["message"])
+        elif t == "error":
+            self.error.emit(ev["message"], ev["details"])
+        elif t == "job_finished":
+            self.job_finished.emit(ev["message"])
 
-    def _generate(self, job, wf: dict, label: str, images: Optional[dict] = None):
-        self._check(job)
-        self._label, self._node = label, ""
-        self.status.emit(label)
-        self.progress.emit(0, 0)
-        missing = missing_models(wf)
-        if missing:
-            raise WorkflowError("; ".join(missing))
-        return self.engine.generate(wf, progress=self._progress_cb(wf), images=images)
 
-    def _progress_cb(self, wf: dict) -> Callable[[dict], None]:
-        def cb(ev: dict) -> None:
-            if ev["event"] == "executing" and ev.get("node"):
-                node = wf.get(str(ev["node"]), {})
-                self._node = node.get("_meta", {}).get("title") or node.get("class_type", "")
-                self.status.emit(f"{self._label} · {self._node}")
-                self.progress.emit(0, 0)
-            elif ev["event"] == "progress":
-                self.progress.emit(int(ev["value"]), int(ev["max"]))
-                self.status.emit(f"{self._label} · {self._node} {ev['value']}/{ev['max']}")
-        return cb
+class LibraryEvents(QObject):
+    """``service.Library`` / ``Events`` as a Qt signal. Events raised on the window's thread arrive
+    at once (so the window's own actions update its views before they return); events from other
+    threads (a phone server) are queued onto the window's thread."""
 
-    def _emit_saved(self, paths: List[Path], images: list) -> None:
-        for path, img in zip(paths, images):
-            self.image_ready.emit(str(path), pil_to_qimage(img))
+    event = Signal(object)
 
-    def _run_generate(self, job: GenerateJob) -> int:
-        base = load_workflow(job.settings.workflow or DEFAULT_TXT2IMG_WORKFLOW)
-        s, prompt, negative = characters.compose(job.settings, job.character, job.prompt, job.negative,
-                                                 get_loras(base), job.outfit)
-        s = resolve_names(s, self.engine.list_models)
-        i2i = load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW) if job.upscale else None
-        text = characters.png_text(job.character, job.outfit)
-        n = 0
-        for i in range(job.count):
-            seed = (job.seed + i) % (MAX_SEED + 1)
-            label = f"Image {i + 1}/{job.count}" if job.count > 1 else "Generating"
-            wf = populate(copy_workflow(base), s, prompt, negative, seed, use_template=job.use_template)
-            result = self._generate(job, wf, f"{label} (seed {seed})")
-            paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}", text=text)
-            self._emit_saved(paths, result.images)
-            n += len(paths)
-            for path, img in zip(paths, result.images) if i2i else ():
-                wf2 = populate(copy_workflow(i2i), s, prompt, negative, seed, image_name=path.name,
-                               image_size=img.size, use_template=job.use_template)
-                up = self._generate(job, wf2, f"{label} · upscale", images={path.name: img})
-                saved = save_images(up.images, up.workflow, job.out_dir, f"{path.stem}_up", img.size, text)
-                self._emit_saved(saved, up.images)
-                n += len(saved)
-        return n
+    def __init__(self, events, parent: Optional[QObject] = None) -> None:
+        super().__init__(parent)
+        self._unsubscribe = events.subscribe(self.event.emit)
 
-    def _run_refine(self, job: RefineJob) -> int:
-        src = load_source(job.path)
-        s = resolve_names(job.settings, self.engine.list_models)
-        s = inherit(s, src, keep_model=not job.use_image_models, keep_loras=not job.use_image_models,
-                    list_files=self.engine.list_models, warn=self.warning.emit)
-        if src.positive is not None:
-            prompt, negative, use_template = src.positive, src.negative, False
-        else:
-            self.warning.emit(f"{job.path.name}: no prompt stored in the image; using the form's")
-            prompt, negative, use_template = job.prompt, job.negative, job.use_template
-        seed = src.seed if src.seed is not None else job.seed
-        wf = populate(load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW), s, prompt, negative, seed,
-                      image_name=job.path.name, image_size=src.image.size, use_template=use_template)
-        result = self._generate(job, wf, f"Refining {job.path.name}", images={job.path.name: src.image})
-        paths = save_images(result.images, result.workflow, job.out_dir, f"{stamp()}_{seed}_{job.path.stem}_up",
-                            src.image.size, src.text())
-        self._emit_saved(paths, result.images)
-        return len(paths)
+    def close(self) -> None:
+        self._unsubscribe()
 
 
 def pil_to_qimage(img) -> QImage:
@@ -337,19 +180,6 @@ class ThumbLoader(QThread):
                 return
             image, (params, char, outfit) = load_thumbnail(p)
             self.loaded.emit(str(p), image, params, char, outfit)
-
-
-def read_params(path: Path) -> tuple:
-    """The image's A1111 ``parameters`` text, character id and outfit id ("" if none). PIL
-    reads only the header here; ``QImageReader.text`` would turn the newlines into spaces."""
-    from PIL import Image
-    try:
-        with Image.open(path) as im:
-            info = im.info
-            values = [info.get(k) for k in ("parameters", characters.PNG_KEY, characters.OUTFIT_KEY)]
-    except OSError:
-        return "", "", ""
-    return tuple(v if isinstance(v, str) else "" for v in values)
 
 
 def load_thumbnail(path: Path):
@@ -395,6 +225,10 @@ class MainWindow(QMainWindow):
         self._last_text: Optional[str] = None  # the file as we last read or wrote it
         self._loading = False
         self._read_config(report=False)
+        # The only writer of the trash, characters, LoRA packs and the config; views follow its events.
+        self.library = Library(self.config_file, lambda: self.raw, lambda: self.out_dir, Trash())
+        self.library_events = LibraryEvents(self.library.events, self)
+        self.library_events.event.connect(self._on_library_event)
         self.character: Optional[Character] = None
         self.outfit: Optional[Outfit] = None  # the active character's outfit (None: base prompt alone)
         self.gallery_char: Optional[str] = None  # the Gallery page shows only this character's images
@@ -492,9 +326,14 @@ class MainWindow(QMainWindow):
         if text == self._last_text:
             return  # our own write, or a folder change that didn't touch the file
         old_chars, old_out = characters.characters_dir(self.raw), self.out_dir
+        pending = {k: v for k, v in self.pending.items() if k in FORM_FIELDS}
         if not self._read_config():
             self.settings_page.set_saved("error", self.config_error or "")
             return
+        if pending:  # form edits not written yet win over the file (they're written shortly)
+            self.raw = dataclasses.replace(self.raw, **pending)
+            self.cfg = dataclasses.replace(self.cfg, **pending)
+            self.snapshot.update(pending)
         self._apply_to_form()
         new_chars = characters.characters_dir(self.raw) != old_chars
         if new_chars:
@@ -542,7 +381,7 @@ class MainWindow(QMainWindow):
             return
         changes, self.pending = self.pending, {}
         try:
-            self._last_text = update_config(self.config_file, changes)
+            self._last_text = self.library.update_config(changes)
         except OSError as e:
             self.pending = {**changes, **self.pending}
             self.settings_page.set_saved("error", str(e))
@@ -620,7 +459,8 @@ class MainWindow(QMainWindow):
         h.setSpacing(0)
         self.pages = QStackedWidget()
         self.pages.addWidget(self._build_generate_page())
-        self.characters_page = CharactersPage(self.history, lambda: self.current_path)
+        self.characters_page = CharactersPage(self.history, lambda: self.current_path, self.library,
+                                              self.library_events)
         self.characters_page.generate_with.connect(self._generate_with)
         self.characters_page.generate_outfit.connect(self._generate_with)
         self.characters_page.open_gallery.connect(self.open_character_gallery)
@@ -634,7 +474,7 @@ class MainWindow(QMainWindow):
         self.settings_page.open_config.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_file))))
         self.pages.addWidget(self.settings_page)
-        self.trash_page = TrashPage(Trash(), self._load_thumbs, lambda: self.out_dir)
+        self.trash_page = TrashPage(self.library, self.library_events, self._load_thumbs, lambda: self.out_dir)
         self.trash_page.restored.connect(self._restored_from_trash)
         self.trash_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.pages.addWidget(self.trash_page)
@@ -885,7 +725,7 @@ class MainWindow(QMainWindow):
         f.addWidget(self._model_card())
         self.loras = LoraChain()
         self.packs = PackMenu(self.loras, lambda: lorapacks.packs_dir(self.raw), self.qs,
-                              lambda msg: self.statusBar().showMessage(msg, 6000))
+                              lambda msg: self.statusBar().showMessage(msg, 6000), self.library, self.library_events)
         f.addWidget(self.loras)
         f.addWidget(self._image_card())
         f.addWidget(self._sampling_card())
@@ -2049,13 +1889,14 @@ class MainWindow(QMainWindow):
         self._refresh_queue()
         self._update_image_actions()
 
-    def _on_job_started(self, job_id: int) -> None:
-        self.jobs = [j for j in self.jobs if j["id"] >= job_id]
+    def _on_job_started(self, job_id: str) -> None:
+        ids = [j["id"] for j in self.jobs]  # the ones before it in the list have finished or were cancelled
+        self.jobs = self.jobs[ids.index(job_id):] if job_id in ids else [j for j in self.jobs if not j["running"]]
         for j in self.jobs:
             j["running"] = j["id"] == job_id
         self._refresh_queue()
 
-    def _track(self, job_id: int, title: str, sub: str) -> None:
+    def _track(self, job_id: str, title: str, sub: str) -> None:
         if not any(j["id"] == job_id for j in self.jobs):
             self.jobs.append({"id": job_id, "title": title, "sub": sub, "running": False})
         self._refresh_queue()
@@ -2201,38 +2042,48 @@ class MainWindow(QMainWindow):
         paths = [p for p in dict.fromkeys(paths) if p in self.items]
         if not paths:
             return
-        gone = set(paths)
+        try:
+            moved = self.library.trash_images([Path(p) for p in paths])  # the views follow in _images_trashed
+        except OSError as e:
+            QMessageBox.warning(self, "Move to trash", f"Couldn't move the image to the trash:\n{e}")
+            return
+        n, skipped = len(moved), len(paths) - len(moved)
+        msg = f"Moved {n} image{'s' if n != 1 else ''} to Recently deleted"
+        self.statusBar().showMessage(msg + (f"; {skipped} couldn't be moved" if skipped else ""), 6000)
+
+    def _on_library_event(self, ev: dict) -> None:
+        if ev["type"] == "images_trashed":
+            self._images_trashed(ev["moved"])
+        elif ev["type"] == "config_changed":  # ours (ignored there: same text) or a phone's
+            QTimer.singleShot(150, self._config_changed_on_disk)
+
+    def _images_trashed(self, moved: list) -> None:
+        """``moved``: [(path, trash Entry)] just moved to the trash, by this window or a phone. Their
+        rows go to the Recently deleted page with their thumbnails; if the one shown went, the next
+        one in the list being browsed is shown (else the one before)."""
+        gone = {str(src) for src, _entry in moved}
         nxt = self.current_path
-        if self.current_path in gone:  # the next image in the list being browsed, else the one before
+        if self.current_path in gone:
             model, row = self._browse_position()
             order = [model.index(r, 0).data(PathRole) for r in range(model.rowCount())]
             nxt = next((p for p in order[row + 1:] if p not in gone), None) if row >= 0 else None
             if nxt is None and row >= 0:
                 nxt = next((p for p in reversed(order[:row]) if p not in gone), None)
-        try:
-            moved = self.trash_page.trash.move_in([Path(p) for p in paths])
-        except OSError as e:
-            QMessageBox.warning(self, "Move to trash", f"Couldn't move the image to the trash:\n{e}")
-            return
         self._syncing = True  # the views' current moves as rows go; pick the next one once, below
         try:
             added = []
             for src, entry in moved:
-                item = self.items.pop(str(src))
-                added.append((entry, item.data(ThumbRole)))
-                self.history.removeRow(item.row())
+                item = self.items.pop(str(src), None)
+                added.append((entry, item.data(ThumbRole) if item is not None else None))
+                if item is not None:
+                    self.history.removeRow(item.row())
         finally:
             self._syncing = False
         self.trash_page.add(added)
         self.characters_page.history_changed()
         self._update_counts()
         if self.current_path not in self.items:
-            if nxt not in self.items:  # it couldn't be moved after all
-                nxt = self.current_path if self.current_path in self.items else None
-            self._set_current(nxt)
-        n, skipped = len(moved), len(paths) - len(moved)
-        msg = f"Moved {n} image{'s' if n != 1 else ''} to Recently deleted"
-        self.statusBar().showMessage(msg + (f"; {skipped} couldn't be moved" if skipped else ""), 6000)
+            self._set_current(nxt if nxt in self.items else None)
 
     def _restored_from_trash(self, restored: list) -> None:
         """``restored``: [(path, thumbnail or None)] put back by the Recently deleted page;

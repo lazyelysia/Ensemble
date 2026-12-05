@@ -106,8 +106,12 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   images to where they were or deletes them for good. It never empties itself; use Empty trash or `--empty-trash`.
 - The prompt, negative, seed mode, active character and window layout are the window's own
   (`~/.config/anima-generator/anima-generator.conf`); everything else is in the config file.
-- The `Engine` runs on a worker thread for the life of the window (`anima_generator/gui.py`), and closing the
-  window waits for it to unload the models (see Shutdown below).
+- The `Engine` runs on a worker thread for the life of the window, and closing the window waits for it to
+  unload the models (see Shutdown below).
+- The GUI is a front end on a Qt-free core, `anima_generator/service.py`: `JobRunner` owns the engine and
+  the job queue, `Library` is the only writer of the trash, characters, LoRA packs and the config file (the
+  window's views follow its events), and `ImageIndex` lists every image by id with a change counter. It's
+  the base for a planned phone companion app that drives the PC over the local network.
 
 ## Settings
 

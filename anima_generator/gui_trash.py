@@ -1,7 +1,9 @@
 """The Recently deleted page: images sent to the trash (``trash``), to restore or delete for good.
 
-The window moves images in (``add``) and puts restored ones back in its history (``restored``).
-Thumbnails come from the window's loader (``load_thumbs``, answered through ``set_thumb``).
+Changes go through ``service.Library`` (the only writer); the page follows its events. The window
+moves images in (``add``, on ``images_trashed``); restored ones go back in its history
+(``restored``, on ``images_restored``). Thumbnails come from the window's loader
+(``load_thumbs``, answered through ``set_thumb``).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from PySide6.QtGui import QDesktopServices, QFont, QImage, QPixmap, QStandardIte
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QMenu, QMessageBox, QVBoxLayout, QWidget)
 
 from . import theme
-from .trash import Entry, Trash, ago, human_size
+from .trash import Entry, ago, human_size
 from .widgets import ElidedLabel, PathRole, SeedRole, ThumbDelegate, ThumbGrid, ThumbRole, button, label, set_tone
 
 EntryRole = Qt.ItemDataRole.UserRole + 10  # trash.Entry
@@ -26,10 +28,13 @@ class TrashPage(QWidget):
     restored = Signal(list)  # [(path, QPixmap or None)] of images put back
     status = Signal(str)
 
-    def __init__(self, trash: Trash, load_thumbs: Callable[[List[Path]], None],
+    def __init__(self, library, events, load_thumbs: Callable[[List[Path]], None],
                  fallback_dir: Callable[[], Path]) -> None:
+        """``library``: ``service.Library``; ``events``: its events as a Qt signal (``gui.LibraryEvents``)."""
         super().__init__()
-        self.trash = trash
+        self.library = library
+        self.trash = library.trash
+        events.event.connect(self._on_event)
         self._load_thumbs = load_thumbs
         self._fallback_dir = fallback_dir
         self.model = QStandardItemModel(self)
@@ -167,14 +172,11 @@ class TrashPage(QWidget):
         entries = [r.data(EntryRole) for r in rows if r.isValid()]
         if not entries:
             return
-        thumbs = {str(e.path): self.items[str(e.path)].data(ThumbRole) for e in entries if str(e.path) in self.items}
         try:
-            back = self.trash.restore(entries, self._fallback_dir())
+            back = self.library.restore(entries, self._fallback_dir())  # the views follow in _on_event
         except OSError as err:
             QMessageBox.warning(self, "Restore", f"Couldn't restore the image:\n{err}")
             return
-        self._take([e for e, _p in back])
-        self.restored.emit([(str(p), thumbs.get(str(e.path))) for e, p in back])
         skipped = len(entries) - len(back)
         n = len(back)
         msg = f"Restored {n} image{'s' if n != 1 else ''}"
@@ -183,15 +185,25 @@ class TrashPage(QWidget):
     def delete(self, rows: List[QModelIndex]) -> None:
         entries = [r.data(EntryRole) for r in rows if r.isValid()]
         if entries and self._confirm(entries):
-            self._deleted(self.trash.delete(entries))
+            self._deleted(self.library.delete_forever(entries))
 
     def empty(self) -> None:
         entries = self._entries()
         if entries and self._confirm(entries, everything=True):
-            self._deleted(self.trash.empty())
+            self._deleted(self.library.empty_trash())
+
+    def _on_event(self, ev: dict) -> None:
+        """Restores and deletes, made here or by a phone (images moved in come through ``add``)."""
+        if ev["type"] == "images_restored":
+            back = ev["restored"]
+            thumbs = {str(e.path): self.items[str(e.path)].data(ThumbRole) for e, _p in back
+                      if str(e.path) in self.items}
+            self._take([e for e, _p in back])
+            self.restored.emit([(str(p), thumbs.get(str(e.path))) for e, p in back])
+        elif ev["type"] == "trash_deleted":
+            self._take(ev["entries"])
 
     def _deleted(self, gone: List[Entry]) -> None:
-        self._take(gone)
         n = len(gone)
         self.status.emit(f"Deleted {n} image{'s' if n != 1 else ''} for good, freed "
                          f"{human_size(sum(e.size for e in gone))}")

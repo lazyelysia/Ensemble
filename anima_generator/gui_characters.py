@@ -3,8 +3,10 @@
 (with ``OutfitsEditor`` for the character's outfits).
 Double-clicking a card (or Enter) opens that character's gallery (``open_gallery``, shown by the window).
 
-Characters are folders in the characters folder (see ``characters``); this page reads and
-writes them there, so the CLI's ``--character`` sees the same ones.
+Characters are folders in the characters folder (see ``characters``); this page reads them
+there and writes them through ``service.Library`` (the only writer), so the CLI's
+``--character`` sees the same ones. The roster follows the library's events, so a change made
+by a phone shows up too.
 """
 
 from __future__ import annotations
@@ -194,8 +196,12 @@ class CharactersPage(QWidget):
     status = Signal(str)
     changed = Signal()            # characters added, edited or removed
 
-    def __init__(self, history: QStandardItemModel, current_image: Callable[[], Optional[str]]) -> None:
+    def __init__(self, history: QStandardItemModel, current_image: Callable[[], Optional[str]], library,
+                 events) -> None:
+        """``library``: ``service.Library``; ``events``: its events as a Qt signal (``gui.LibraryEvents``)."""
         super().__init__()
+        self.library = library
+        events.event.connect(self._on_event)
         self.history = history
         self.current_image = current_image
         self.folder = Path("characters")
@@ -694,22 +700,22 @@ class CharactersPage(QWidget):
 
     def _save(self, dlg: "CharacterDialog") -> None:
         c = dlg.result_character()
-        try:
-            if not c.id:
-                c = dataclasses.replace(c, id=chars.new_id(self.folder, c.name))
-            if dlg.cover_source:
-                c = chars.set_cover(c, Path(dlg.cover_source), self.folder)
-            elif dlg.cover_removed:
-                old = self.get(c.id)
-                if old:
-                    chars.remove_cover(old)
-                c = dataclasses.replace(c, cover=None)
-            c = chars.save(c, self.folder)
+        try:  # the roster reloads (and selects it) in _on_event
+            c = self.library.save_character(c, self.folder, cover_source=dlg.cover_source or None,
+                                            remove_cover=dlg.cover_removed)
         except OSError as e:
             QMessageBox.warning(self, "Save character", f"Couldn't save {c.name}:\n{e}")
             return
-        self.reload(select=c.id)
         self.status.emit(f"Saved {c.name} to {c.path}")
+
+    def _on_event(self, ev: dict) -> None:
+        """A character saved or deleted, here (the saved one gets selected) or by a phone."""
+        if ev["type"] == "character_saved":
+            self.reload(select=ev["character"].id if ev["source"] == "desktop" else None)
+        elif ev["type"] == "character_deleted":
+            if ev["source"] == "desktop" or self.selected == ev["character"].id:
+                self.selected = None
+            self.reload()
 
     def delete(self, cid: Optional[str]) -> None:
         c = self.get(cid)
@@ -724,12 +730,10 @@ class CharactersPage(QWidget):
         if box.buttonRole(box.clickedButton()) != QMessageBox.ButtonRole.DestructiveRole:
             return
         try:
-            chars.delete(c)
+            self.library.delete_character(c)  # the roster reloads in _on_event
         except OSError as e:
             QMessageBox.warning(self, "Delete character", str(e))
             return
-        self.selected = None
-        self.reload()
         self.status.emit(f"Deleted {c.name}")
 
     def duplicate(self, cid: Optional[str]) -> None:
@@ -744,11 +748,10 @@ class CharactersPage(QWidget):
         if c is None or not image:
             return
         try:
-            c = chars.save(chars.set_cover(c, Path(image), self.folder), self.folder)
+            c = self.library.set_cover(c, Path(image), self.folder)  # the roster reloads in _on_event
         except OSError as e:
             QMessageBox.warning(self, "Set cover", str(e))
             return
-        self.reload(select=c.id)
         self.status.emit(f"{c.name}'s cover set to {Path(image).name}")
 
     def _sheet_menu(self, pos, cid: Optional[str] = None) -> None:

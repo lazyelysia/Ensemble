@@ -4,6 +4,9 @@ Packs are the TOML files ``lorapacks`` reads and writes, so the CLI's ``--lora-p
 same ones. Loading a pack replaces the chain (switched-off LoRAs come back switched off).
 The pack last loaded or saved is the *current* one: the card says so under its title, marks
 it "edited" once the chain differs, and Packs › Update writes the chain back to it.
+
+Packs are written through ``service.Library`` (the only writer); the menu and the dialog follow its
+events, so a pack changed by a phone shows up too.
 """
 
 from __future__ import annotations
@@ -36,8 +39,12 @@ class PackMenu(QObject):
     ``folder`` gives the packs folder (it follows the config)."""
 
     def __init__(self, chain: LoraChain, folder: Callable[[], Path], qs: QSettings,
-                 status: Callable[[str], None]) -> None:
+                 status: Callable[[str], None], library, events) -> None:
+        """``library``: ``service.Library``; ``events``: its events as a Qt signal (``gui.LibraryEvents``)."""
         super().__init__(chain)
+        self.library = library
+        self.events = events
+        events.event.connect(self._on_event)
         self.chain = chain
         self.folder = folder
         self.qs = qs
@@ -160,6 +167,21 @@ class PackMenu(QObject):
                                  QMessageBox.StandardButton.Cancel)
         return r == QMessageBox.StandardButton.Yes
 
+    def _on_event(self, ev: dict) -> None:
+        """The current pack saved (renamed, updated) or deleted, here or by a phone."""
+        t = ev["type"]
+        if t not in ("pack_saved", "pack_deleted") or not self.current:
+            return
+        pack = ev["pack"]
+        if pack.id != self.current.id or (pack.path and pack.path.parent != self.folder()):
+            return
+        if t == "pack_saved":
+            self.current = pack
+        else:
+            self.current = None
+            self.qs.setValue(QS_KEY, "")
+        self.refresh()
+
     def save_as(self) -> None:
         full = self.chain.full_chain()
         if not full:
@@ -181,7 +203,7 @@ class PackMenu(QObject):
                 return
             pid = same.id
         try:
-            pack = lorapacks.save(Pack(id=pid, name=name, description=desc, chain=full), folder)
+            pack = self.library.save_pack(Pack(id=pid, name=name, description=desc, chain=full), folder)
         except OSError as e:
             QMessageBox.warning(self.chain.window(), "Couldn't save the pack", str(e))
             return
@@ -194,7 +216,7 @@ class PackMenu(QObject):
         pack = Pack(id=self.current.id, name=self.current.name, description=self.current.description,
                     chain=self.chain.full_chain())
         try:
-            pack = lorapacks.save(pack, self.folder())
+            pack = self.library.save_pack(pack, self.folder())
         except OSError as e:
             QMessageBox.warning(self.chain.window(), "Couldn't save the pack", str(e))
             return
@@ -202,7 +224,8 @@ class PackMenu(QObject):
         self.status(f"Updated LoRA pack “{pack.name}”")
 
     def manage(self) -> None:
-        dlg = ManageDialog(self.chain.window(), self.folder(), self.current.id if self.current else None)
+        dlg = ManageDialog(self.chain.window(), self.folder(), self.library, self.events,
+                           self.current.id if self.current else None)
         dlg.exec()
         if self.current:  # renamed or deleted there
             packs, _ = lorapacks.load_all(self.folder())
@@ -284,9 +307,12 @@ class PackDialog(QDialog):
 class ManageDialog(QDialog):
     """Rename, describe, delete or load packs. ``to_load`` is the pack picked with Load."""
 
-    def __init__(self, parent: QWidget, folder: Path, current_id: Optional[str] = None) -> None:
+    def __init__(self, parent: QWidget, folder: Path, library, events, current_id: Optional[str] = None) -> None:
         super().__init__(parent)
         self.folder = Path(folder)
+        self.library = library
+        events.event.connect(self._on_event)
+        self.finished.connect(lambda _r: events.event.disconnect(self._on_event))
         self.to_load: Optional[Pack] = None
         self.packs: List[Pack] = []
         self.setWindowTitle("LoRA packs")
@@ -399,12 +425,11 @@ class ManageDialog(QDialog):
         if not p or not self.name.text().strip():
             return
         try:  # same id: renaming keeps the file name, so --lora-pack <id> keeps working
-            lorapacks.save(Pack(id=p.id, name=self.name.text().strip(), description=self.desc.text().strip(),
-                                chain=p.chain), self.folder)
+            self.library.save_pack(Pack(id=p.id, name=self.name.text().strip(), description=self.desc.text().strip(),
+                                        chain=p.chain), self.folder)  # the list reloads in _on_event
         except OSError as e:
             QMessageBox.warning(self, "Couldn't save the pack", str(e))
             return
-        self._reload(p.id)
 
     def _delete(self) -> None:
         p = self._pack()
@@ -416,11 +441,16 @@ class ManageDialog(QDialog):
         if r != QMessageBox.StandardButton.Yes:
             return
         try:
-            lorapacks.delete(p)
+            self.library.delete_pack(p)  # the list reloads in _on_event
         except OSError as e:
             QMessageBox.warning(self, "Couldn't delete the pack", str(e))
             return
-        self._reload()
+
+    def _on_event(self, ev: dict) -> None:
+        """A pack saved or deleted, here or by a phone: reload the list, keeping the selection."""
+        if ev["type"] in ("pack_saved", "pack_deleted"):
+            p = self._pack()
+            self._reload(p.id if p else None)
 
     def _load(self) -> None:
         p = self._pack()
