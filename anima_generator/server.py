@@ -18,7 +18,9 @@ Security:
 State (certificate, key, devices) lives in ``~/.config/anima-generator/server/``, never in the
 project folder.
 
-API v1 (see notes/plans/android-app.md):
+API v1 (see notes/plans/android-app.md). Writes go through ``Library``, so the desktop app (when it
+hosts the server) shows them at once. A character's ``rev`` is its ETag: ``PUT`` needs ``If-Match``
+and answers 412 with the current version when it changed meanwhile.
 
     GET  /api/v1/info                     app, api version, PC name, engine state (no auth)
     POST /api/v1/pair                     {"code", "device"} -> {"token", "device_id"} (no auth)
@@ -36,6 +38,16 @@ API v1 (see notes/plans/android-app.md):
     GET  /api/v1/jobs                     {"jobs": [job, the running one first], "busy", "waiting"}
     DELETE /api/v1/jobs                   cancel the running job and everything queued (anyone's)
     DELETE /api/v1/jobs/{id}              cancel one job
+    PATCH /api/v1/config                  {field: value or null} (the fields GET config shows) -> as GET config
+    POST /api/v1/models/refresh           rescan the model folders -> {folder: [names]}
+    POST /api/v1/characters               a character (no id) -> 201 character, "outfit_ids": {client_id: id}
+    PUT  /api/v1/characters/{id}          If-Match: <rev>; 412 {"error", "current"} on a conflict
+    DELETE /api/v1/characters/{id}        (If-Match optional) keeps its images
+    PUT  /api/v1/characters/{id}/cover    {"image": <image id>}; DELETE .../cover removes it
+    POST /api/v1/packs; PUT/DELETE packs/{id}   last write wins
+    DELETE /api/v1/images/{id}            to the trash -> {"trash": name}
+    POST /api/v1/trash/restore            {"names": [...]} -> {"restored": [{"name", "image"}]}
+    DELETE /api/v1/trash/{name}           for good; DELETE /api/v1/trash empties it (?older_than_days=)
     GET  /api/v1/events                   WebSocket of JSON events (see ``Broadcaster``); starts with "hello"
 """
 
@@ -60,8 +72,9 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import characters
 from .characters import Character
 from .lorapacks import Pack
-from .service import (CACHE_DIR, IMAGE_SUFFIXES, CursorExpired, GenerateJob, ImageIndex, JobRequestError,
-                      JobRunner, Library, RefineJob, describe_job, job_from_request)
+from .service import (CACHE_DIR, CONFIG_FIELDS, IMAGE_SUFFIXES, Conflict, CursorExpired, GenerateJob, ImageIndex,
+                      JobRunner, Library, RefineJob, RequestError, character_from_json, character_rev, config_changes,
+                      describe_job, job_from_request, pack_from_json)
 from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
 
 API_VERSION = 1
@@ -71,10 +84,6 @@ THUMB_DIR = CACHE_DIR / "thumbs"
 MODEL_FOLDERS = ("diffusion_models", "loras", "vae", "text_encoders", "upscale_models")
 LIST_KEYS = {"diffusion_models": "models", "loras": "loras", "vae": "vaes", "text_encoders": "text_encoders",
              "upscale_models": "upscalers"}  # JobRunner.lists() keys
-# Config values the phone sees (paths and the engine section stay on the PC).
-CONFIG_FIELDS = ("pos_template", "neg_template", "diffusion_model", "checkpoint", "loras", "disabled_loras", "vae",
-                 "text_encoder", "width", "height", "steps", "cfg", "sampler", "scheduler", "ref_steps", "ref_cfg",
-                 "ref_sampler", "ref_scheduler", "denoise", "upscale_by", "upscale_model")
 PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"  # no 0/O, 1/I/L
 PAIR_TTL = 600         # seconds a pairing code stays valid
 PAIR_TRIES = 5         # wrong codes before the current one is replaced
@@ -279,23 +288,6 @@ class Hub:
 
 
 # ====================================================================== JSON views
-def _sha256_files(*paths: Optional[Path]) -> str:
-    h = hashlib.sha256()
-    for p in paths:
-        h.update(b"\0")
-        if p is not None:
-            try:
-                h.update(p.read_bytes())
-            except OSError:
-                pass
-    return h.hexdigest()
-
-
-def character_rev(c: Character) -> str:
-    """sha256 of character.toml and the cover file (whatever ``cover_path()`` resolves to)."""
-    return _sha256_files(c.path, c.cover_path())
-
-
 def _chain(loras, disabled) -> Tuple[list, list]:
     return [[n, w] for n, w in loras or []], [[i, n, w] for i, n, w in disabled or []]
 
@@ -601,7 +593,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
 
     async def get_character(request):
         c = await blocking(find_character, request.match_info["id"])
-        return web.json_response(await blocking(character_json, c))
+        return await blocking(character_response, c)
 
     async def get_cover(request):
         c = await blocking(find_character, request.match_info["id"])
@@ -689,6 +681,192 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
         data = await blocking(make_thumb, p, w, key)
         return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
+    # ------------------------------------------------------------------ writes
+    async def body_json(request):
+        try:
+            return await request.json()
+        except ValueError:
+            raise web.HTTPBadRequest(reason="expected JSON")
+
+    def source(request) -> str:
+        return request["device"]["name"]
+
+    async def write(fn, *args, **kw):
+        """Run a Library write off the loop; RequestError -> 400, OSError -> 500 with the reason."""
+        try:
+            return await blocking(lambda: fn(*args, **kw))
+        except RequestError as e:
+            raise web.HTTPBadRequest(reason=str(e))
+        except OSError as e:
+            logging.warning("write failed: %s", e)
+            raise web.HTTPInternalServerError(reason=f"couldn't write: {e.strerror or e}")
+
+    async def patch_config(request):
+        try:
+            changes = config_changes(await body_json(request))
+        except RequestError as e:
+            return error(400, str(e))
+        await write(hub.library.update_config, changes, source=source(request))
+        return await config(request)
+
+    async def refresh_models(request):
+        need_runner()
+        need_engine()
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+
+        def on(ev):
+            if ev["type"] == "lists_refreshed":
+                loop.call_soon_threadsafe(lambda: fut.done() or fut.set_result(ev["lists"]))
+        unsubscribe = hub.runner.events.subscribe(on)
+        try:
+            hub.runner.refresh_lists()  # the desktop's combos follow too (lists_refreshed)
+            lists = await asyncio.wait_for(fut, 120)
+        except asyncio.TimeoutError:
+            return error(504, "the rescan took too long")
+        finally:
+            unsubscribe()
+        if not lists:
+            return error(500, "the rescan failed (see the PC's log)")
+        return web.json_response({f: lists.get(LIST_KEYS[f], []) for f in MODEL_FOLDERS})
+
+    def if_match(request, required: bool) -> Optional[str]:
+        v = request.headers.get("If-Match")
+        if v is None:
+            if required:
+                raise web.HTTPPreconditionRequired(reason="If-Match: <rev> is required")
+            return None
+        return v.strip().strip('"')
+
+    def conflict(e: Conflict):
+        current = character_json(e.current) if e.current is not None else None
+        return web.json_response({"error": "changed on the PC meanwhile" if current else "deleted on the PC meanwhile",
+                                  "current": current}, status=412)
+
+    def character_response(c: Character, status: int = 200, extra: Optional[dict] = None):
+        body = character_json(c)
+        if extra:
+            body.update(extra)
+        return web.json_response(body, status=status, headers={"ETag": f'"{body["rev"]}"'})
+
+    async def create_character(request):
+        data = await body_json(request)
+        try:
+            char, mapping = character_from_json(data)
+        except RequestError as e:
+            return error(400, str(e))
+        c = await write(hub.library.save_character, char, source=source(request))
+        return character_response(c, 201, {"outfit_ids": mapping})
+
+    async def put_character(request):
+        cid = request.match_info["id"]
+        rev = if_match(request, required=True)
+        existing = await blocking(find_character, cid)
+        data = await body_json(request)
+        try:
+            char, mapping = character_from_json(data, cid, existing)
+        except RequestError as e:
+            return error(400, str(e))
+        try:
+            c = await write(hub.library.save_character, char, source=source(request), if_rev=rev)
+        except Conflict as e:
+            return conflict(e)
+        return character_response(c, 200, {"outfit_ids": mapping})
+
+    async def delete_character(request):
+        cid = request.match_info["id"]
+        rev = if_match(request, required=False)
+        c = await blocking(find_character, cid)
+        try:
+            await write(hub.library.delete_character, c, source=source(request), if_rev=rev)
+        except Conflict as e:
+            return conflict(e)
+        return web.json_response({"deleted": cid})
+
+    async def put_cover(request):
+        c = await blocking(find_character, request.match_info["id"])
+        data = await body_json(request)
+        image = data.get("image") if isinstance(data, dict) else None
+        path = hub.index.image_path(image) if isinstance(image, str) else None
+        if path is None:
+            return error(400, f"no image {image!r}")
+        c = await write(hub.library.set_cover, c, path, source=source(request))
+        return character_response(c)
+
+    async def delete_cover(request):
+        c = await blocking(find_character, request.match_info["id"])
+        c = await write(hub.library.save_character, c, remove_cover=True, source=source(request))
+        return character_response(c)
+
+    def find_pack(pid: str) -> Pack:
+        from . import lorapacks
+        folder = hub.library.packs_dir()
+        if not pid or pid != Path(pid).name or pid.startswith(".") or not (folder / f"{pid}.toml").is_file():
+            raise web.HTTPNotFound(reason=f"no pack {pid!r}")
+        try:
+            return lorapacks.load(folder / f"{pid}.toml")
+        except (OSError, ValueError) as e:
+            raise web.HTTPInternalServerError(reason=f"pack {pid!r} can't be read: {e}")
+
+    async def create_pack(request):
+        try:
+            pack = pack_from_json(await body_json(request))
+        except RequestError as e:
+            return error(400, str(e))
+        p = await write(hub.library.save_pack, pack, source=source(request))
+        return web.json_response(pack_json(p), status=201)
+
+    async def put_pack(request):
+        old = await blocking(find_pack, request.match_info["id"])
+        try:
+            pack = pack_from_json(await body_json(request), old.id)
+        except RequestError as e:
+            return error(400, str(e))
+        p = await write(hub.library.save_pack, pack, source=source(request))
+        return web.json_response(pack_json(p))
+
+    async def delete_pack(request):
+        p = await blocking(find_pack, request.match_info["id"])
+        await write(hub.library.delete_pack, p, source=source(request))
+        return web.json_response({"deleted": p.id})
+
+    async def delete_image(request):
+        p = image_or_404(request.match_info["id"])
+        moved = await write(hub.library.trash_images, [p], source=source(request))
+        return web.json_response({"trash": moved[0][1].path.name})
+
+    async def restore_trash(request):
+        data = await body_json(request)
+        names = data.get("names") if isinstance(data, dict) else None
+        if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
+            return error(400, "names must be a list of trash names")
+        wanted = set(names)
+        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name in wanted]
+        if not entries:
+            return error(404, "none of those are in the trash")
+        back = await write(hub.library.restore, entries, source=source(request))
+        return web.json_response({"restored": [{"name": e.path.name, "image": hub.index.image_id(p)}
+                                               for e, p in back]})
+
+    async def delete_trashed(request):
+        name = request.match_info["name"]
+        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name == name]
+        if not entries:
+            return error(404, f"no trashed image {name!r}")
+        gone = await write(hub.library.delete_forever, entries, source=source(request))
+        return web.json_response({"deleted": [e.path.name for e in gone], "freed": sum(e.size for e in gone)})
+
+    async def empty_trash(request):
+        days = request.query.get("older_than_days")
+        try:
+            older = float(days) * 86400 if days is not None else None
+        except ValueError:
+            return error(400, "older_than_days must be a number")
+        if older is not None and (older < 0 or older != older):
+            return error(400, "older_than_days must be 0 or more")
+        gone = await write(hub.library.empty_trash, older, source=source(request))
+        return web.json_response({"deleted": [e.path.name for e in gone], "freed": sum(e.size for e in gone)})
+
     # ------------------------------------------------------------------ jobs
     def need_runner():
         if hub.runner is None:
@@ -705,7 +883,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
         device = request["device"]["name"]
         try:
             job = await blocking(job_from_request, body, hub.library, hub.index, device)
-        except JobRequestError as e:
+        except RequestError as e:
             return error(400, str(e))
         hub.runner.submit(job)
         return web.json_response({"id": job.id, "job": job_json(job, hub.index)}, status=201)
@@ -781,6 +959,20 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
     app.router.add_delete(f"{v}/jobs", cancel_all)
     app.router.add_delete(f"{v}/jobs/{{id}}", cancel_one)
     app.router.add_get(f"{v}/events", events)
+    app.router.add_patch(f"{v}/config", patch_config)
+    app.router.add_post(f"{v}/models/refresh", refresh_models)
+    app.router.add_post(f"{v}/characters", create_character)
+    app.router.add_put(f"{v}/characters/{{id}}", put_character)
+    app.router.add_delete(f"{v}/characters/{{id}}", delete_character)
+    app.router.add_put(f"{v}/characters/{{id}}/cover", put_cover)
+    app.router.add_delete(f"{v}/characters/{{id}}/cover", delete_cover)
+    app.router.add_post(f"{v}/packs", create_pack)
+    app.router.add_put(f"{v}/packs/{{id}}", put_pack)
+    app.router.add_delete(f"{v}/packs/{{id}}", delete_pack)
+    app.router.add_delete(f"{v}/images/{{id:.+}}", delete_image)
+    app.router.add_post(f"{v}/trash/restore", restore_trash)
+    app.router.add_delete(f"{v}/trash", empty_trash)
+    app.router.add_delete(f"{v}/trash/{{name}}", delete_trashed)
     return app
 
 

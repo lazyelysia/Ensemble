@@ -276,8 +276,10 @@ PNGs go to `./output/` by default and carry two text chunks:
 
 A companion phone app is planned that drives this PC over the local network. Its server works already: it serves
 the config, model lists, characters, LoRA packs, the gallery with thumbnails and the trash, takes generate and
-refine jobs (they share one queue with the desktop app) and streams progress and changes over a WebSocket. Editing
-from the phone comes next.
+refine jobs (they share one queue with the desktop app), streams progress and changes over a WebSocket, and takes
+edits: config changes, characters (with outfits and covers), LoRA packs, deleting images and the trash. Edits go
+through the same code as the desktop app's, which shows them at once. A character edit made from an out-of-date copy
+is refused with the current version, so nothing is silently overwritten.
 
 ```sh
 ./run.sh --serve                   # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765

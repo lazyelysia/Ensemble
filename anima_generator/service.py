@@ -24,8 +24,10 @@ import dataclasses
 import hashlib
 import json
 import logging
+import math
 import os
 import random
+import re
 import threading
 import time
 import uuid
@@ -421,6 +423,32 @@ class JobRunner:
 
 
 # ====================================================================== library (the writer)
+def _sha256_files(*paths: Optional[Path]) -> str:
+    h = hashlib.sha256()
+    for p in paths:
+        h.update(b"\0")
+        if p is not None:
+            try:
+                h.update(Path(p).read_bytes())
+            except OSError:
+                pass
+    return h.hexdigest()
+
+
+def character_rev(c: Character) -> str:
+    """The character's revision: sha256 of its character.toml and its cover file (whatever
+    ``cover_path()`` resolves to). Any edit, here, on a phone or by hand, changes it."""
+    return _sha256_files(c.path, c.cover_path())
+
+
+class Conflict(Exception):
+    """A write that expected another revision. ``current``: the character as it is now (None if gone)."""
+
+    def __init__(self, current: Optional[Character]) -> None:
+        super().__init__("changed meanwhile")
+        self.current = current
+
+
 def default_out_dir(settings: Settings) -> Path:
     return Path(settings.output_dir).expanduser() if settings.output_dir else PROJECT_DIR / "output"
 
@@ -484,12 +512,29 @@ class Library:
         return gone
 
     # ------------------------------------------------------------------ characters
+    def _current(self, folder: Path, cid: str) -> Optional[Character]:
+        p = folder / cid / characters.FILE
+        try:
+            return characters.load(p) if p.is_file() else None
+        except (OSError, ValueError):
+            return None
+
+    def _check_rev(self, folder: Path, cid: str, if_rev: Optional[str]) -> None:
+        if if_rev is None:
+            return
+        current = self._current(folder, cid)
+        if current is None or character_rev(current) != if_rev:
+            raise Conflict(current)
+
     def save_character(self, char: Character, folder: Optional[Path] = None, cover_source: Optional[Path] = None,
-                       remove_cover: bool = False, source: str = "desktop") -> Character:
+                       remove_cover: bool = False, source: str = "desktop", if_rev: Optional[str] = None) -> Character:
         """Write ``char`` (a new id from its name if it has none), with a new cover copied from
-        ``cover_source``, or its stored cover removed. Returns it as saved."""
+        ``cover_source``, or its stored cover removed. Returns it as saved. With ``if_rev``, only if
+        the character on disk still has that revision (else ``Conflict``)."""
         folder = Path(folder) if folder else self.characters_dir()
         with self._lock:
+            if char.id:
+                self._check_rev(folder, char.id, if_rev)
             created = not char.id
             if created:
                 char = dataclasses.replace(char, id=characters.new_id(folder, char.name))
@@ -508,9 +553,12 @@ class Library:
                   source: str = "desktop") -> Character:
         return self.save_character(char, folder, cover_source=image, source=source)
 
-    def delete_character(self, char: Character, source: str = "desktop") -> None:
-        """Remove its file and stored cover; the images made with it are kept."""
+    def delete_character(self, char: Character, source: str = "desktop", if_rev: Optional[str] = None) -> None:
+        """Remove its file and stored cover; the images made with it are kept. With ``if_rev``, only
+        if it still has that revision (else ``Conflict``)."""
         with self._lock:
+            if char.path is not None:
+                self._check_rev(char.path.parent.parent, char.id, if_rev)
             characters.delete(char)
         self.events.emit("character_deleted", character=char, source=source)
 
@@ -818,32 +866,96 @@ class ImageIndex:
 
 
 # ====================================================================== job requests
-class JobRequestError(ValueError):
-    """A job request that can't be run; the message says why (safe to show the sender)."""
+class RequestError(ValueError):
+    """A request from a client that can't be carried out; the message says why (safe to show the sender)."""
+
+
+class JobRequestError(RequestError):
+    """A job request that can't be run."""
 
 
 _INT_FIELDS = {"width": (64, 8192), "height": (64, 8192), "steps": (1, 1000), "ref_steps": (1, 1000)}
-_FLOAT_FIELDS = {"cfg": (0.0, 100.0), "upscale_by": (0.1, 8.0), "denoise": (0.0, 1.0)}
-_NAME_FIELDS = ("diffusion_model", "vae", "text_encoder", "sampler", "scheduler", "upscale_model")
+_FLOAT_FIELDS = {"cfg": (0.0, 100.0), "ref_cfg": (0.0, 100.0), "upscale_by": (0.1, 8.0), "denoise": (0.0, 1.0)}
+_NAME_FIELDS = ("diffusion_model", "checkpoint", "vae", "text_encoder", "sampler", "scheduler", "ref_sampler",
+                "ref_scheduler", "upscale_model")
+_TEXT_FIELDS = ("pos_template", "neg_template")
+# Config fields a phone may see and change: never paths or the engine section.
+CONFIG_FIELDS = ("pos_template", "neg_template", "diffusion_model", "checkpoint", "loras", "disabled_loras", "vae",
+                 "text_encoder", "width", "height", "steps", "cfg", "sampler", "scheduler", "ref_steps", "ref_cfg",
+                 "ref_sampler", "ref_scheduler", "denoise", "upscale_by", "upscale_model")
+MAX_TEXT = 20000  # characters in one text field
+
+
+def _clean_text(v: Any, what: str, multiline: bool, err=RequestError) -> str:
+    """``v`` as text: no control characters (newlines only where ``multiline``), at most ``MAX_TEXT`` long."""
+    if not isinstance(v, str):
+        raise err(f"{what} must be text")
+    if len(v) > MAX_TEXT:
+        raise err(f"{what} is too long")
+    bad = [ch for ch in v if (ord(ch) < 32 and not (multiline and ch in "\n\t")) or ord(ch) == 127]
+    if bad:
+        raise err(f"{what} has control characters" + ("" if multiline else " (or a line break)"))
+    return v
 
 
 def _number(v: Any, what: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         raise JobRequestError(f"{what} must be a number")
     return float(v)
 
 
-def _overrides(raw: Any) -> Dict[str, Any]:
-    """Validated Settings overrides from a request's ``settings`` object (form fields only)."""
+def _lora_name(v: Any, err=JobRequestError) -> str:
+    """A LoRA name as config / TOML chains can hold it: one line, no comma, not starting with "!"."""
+    if not isinstance(v, str) or not v.strip():
+        raise err("a LoRA name must be text")
+    name = _clean_text(v.strip(), "a LoRA name", multiline=False, err=err)
+    if "," in name or name.startswith("!"):
+        raise err(f"LoRA name {name!r} can't contain a comma or start with !")
+    return name
+
+
+def _lora_list(v: Any, what: str, err=JobRequestError) -> List[Tuple[str, float]]:
+    if not isinstance(v, list):
+        raise err(f"{what} must be a list of [name, strength]")
+    out = []
+    for x in v:
+        if not (isinstance(x, list) and len(x) == 2):
+            raise err(f"{what} must be a list of [name, strength]")
+        out.append((_lora_name(x[0], err), _number(x[1], "a LoRA strength")))
+    return out
+
+
+def _disabled_list(v: Any, what: str, err=JobRequestError) -> List[Tuple[int, str, float]]:
+    if not isinstance(v, list):
+        raise err(f"{what} must be a list of [position, name, strength]")
+    out = []
+    for x in v:
+        if not (isinstance(x, list) and len(x) == 3):
+            raise err(f"{what} must be a list of [position, name, strength]")
+        pos = _number(x[0], "a LoRA position")
+        if pos != int(pos) or pos < 0:
+            raise err("a LoRA position must be a whole number, 0 or more")
+        out.append((int(pos), _lora_name(x[1], err), _number(x[2], "a LoRA strength")))
+    return out
+
+
+def _overrides(raw: Any, fields: Tuple[str, ...] = FORM_FIELDS, what: str = "settings",
+               err=JobRequestError, allow_unset: bool = False) -> Dict[str, Any]:
+    """Validated Settings values from a client's object, ``fields`` only. With ``allow_unset``,
+    null unsets a field (the workflow's value applies)."""
     if raw is None:
         return {}
     if not isinstance(raw, dict):
-        raise JobRequestError("settings must be an object")
+        raise err(f"{what} must be an object")
     out: Dict[str, Any] = {}
     for k, v in raw.items():
-        if k not in FORM_FIELDS:
-            raise JobRequestError(f"settings.{k} can't be set by a job")
-        if k in _INT_FIELDS:
+        if k not in fields:
+            raise err(f"{what}.{k} can't be set here")
+        if v is None and allow_unset:
+            out[k] = None
+        elif k in _TEXT_FIELDS:
+            out[k] = _clean_text(v, k, multiline=True, err=err)
+        elif k in _INT_FIELDS:
             lo, hi = _INT_FIELDS[k]
             n = _number(v, k)
             if n != int(n) or not lo <= n <= hi:
@@ -857,33 +969,116 @@ def _overrides(raw: Any) -> Dict[str, Any]:
             out[k] = n
         elif k in _NAME_FIELDS:
             if v is not None and (not isinstance(v, str) or not v.strip()):
-                raise JobRequestError(f"{k} must be a name")
-            out[k] = v
+                raise err(f"{k} must be a name")
+            out[k] = _clean_text(v, k, multiline=False, err=err) if v is not None else None
         elif k == "loras":
-            if not isinstance(v, list):
-                raise JobRequestError("loras must be a list of [name, strength]")
-            items = []
-            for x in v:
-                if not (isinstance(x, list) and len(x) == 2 and isinstance(x[0], str) and x[0].strip()):
-                    raise JobRequestError("loras must be a list of [name, strength]")
-                items.append((x[0], _number(x[1], "a LoRA strength")))
-            out[k] = items
+            out[k] = _lora_list(v, "loras", err)
         elif k == "disabled_loras":
-            if v is None:
-                out[k] = None
-                continue
-            if not isinstance(v, list):
-                raise JobRequestError("disabled_loras must be a list of [position, name, strength]")
-            items = []
-            for x in v:
-                if not (isinstance(x, list) and len(x) == 3 and isinstance(x[1], str) and x[1].strip()):
-                    raise JobRequestError("disabled_loras must be a list of [position, name, strength]")
-                pos = _number(x[0], "a LoRA position")
-                if pos != int(pos) or pos < 0:
-                    raise JobRequestError("a LoRA position must be a whole number, 0 or more")
-                items.append((int(pos), x[1], _number(x[2], "a LoRA strength")))
-            out[k] = items or None
+            out[k] = (_disabled_list(v, "disabled_loras", err) or None) if v is not None else None
     return out
+
+
+def config_changes(raw: Any) -> Dict[str, Any]:
+    """Validated config changes from a client (``CONFIG_FIELDS`` only; null unsets a field)."""
+    changes = _overrides(raw, CONFIG_FIELDS, "config", RequestError, allow_unset=True)
+    if not changes:
+        raise RequestError("no changes")
+    return changes
+
+
+_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+def _opt_text(d: dict, key: str, what: str, multiline: bool = True) -> str:
+    v = d.get(key, "")
+    return "" if v is None else _clean_text(v, f"{what}.{key}", multiline)
+
+
+def _chain_fields(d: dict, what: str) -> Tuple[List[Tuple[str, float]], List[Tuple[int, str, float]]]:
+    loras = _lora_list(d.get("loras") or [], f"{what}.loras", RequestError)
+    disabled = _disabled_list(d.get("disabled_loras") or [], f"{what}.disabled_loras", RequestError)
+    return loras, disabled
+
+
+def character_from_json(data: Any, cid: str = "", existing: Optional[Character] = None
+                        ) -> Tuple[Character, Dict[str, str]]:
+    """A Character from a client's JSON (``server.character_json`` shape, without rev / has_cover),
+    for id ``cid`` ("" = new). Outfits with no id get one (``new_outfit_id``); a client may tag
+    them with ``client_id`` and gets back {client_id: id}. The cover and path come from ``existing``.
+    Raises ``RequestError``."""
+    if not isinstance(data, dict):
+        raise RequestError("a character must be an object")
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise RequestError("a character needs a name")
+    name = _clean_text(name.strip(), "name", multiline=False)
+    tags = data.get("tags") or []
+    if not isinstance(tags, list):
+        raise RequestError("tags must be a list of text")
+    tags = [_clean_text(t, "a tag", multiline=False).strip() for t in tags]
+    loras, disabled = _chain_fields(data, "character")
+    raw_outfits = data.get("outfits") or []
+    if not isinstance(raw_outfits, list):
+        raise RequestError("outfits must be a list")
+    outfits: List[Outfit] = []
+    mapping: Dict[str, str] = {}
+    pending: List[Tuple[int, dict]] = []
+    for i, o in enumerate(raw_outfits):
+        if not isinstance(o, dict):
+            raise RequestError("each outfit must be an object")
+        oname = o.get("name")
+        if not isinstance(oname, str) or not oname.strip():
+            raise RequestError("each outfit needs a name")
+        ol, od = _chain_fields(o, f"outfit {oname!r}")
+        outfit = Outfit(id=o.get("id") or "", name=_clean_text(oname.strip(), "outfit name", multiline=False),
+                        prompt=_opt_text(o, "prompt", "outfit"), negative=_opt_text(o, "negative", "outfit"),
+                        loras=ol, disabled_loras=od)
+        if outfit.id:
+            known = {x.id for x in existing.outfits} if existing else set()
+            if not isinstance(outfit.id, str) or outfit.id == characters.NO_OUTFIT or \
+                    not (_ID.fullmatch(outfit.id) or outfit.id in known):
+                raise RequestError(f"bad outfit id {outfit.id!r}")
+        else:
+            pending.append((i, o))
+        outfits.append(outfit)
+    ids = [o.id for o in outfits if o.id]
+    if len(ids) != len(set(ids)):
+        raise RequestError("two outfits have the same id")
+    for i, o in pending:  # after the given ids are known, so new ones don't clash with them
+        new = characters.new_outfit_id([x for x in outfits if x.id], outfits[i].name)
+        outfits[i] = dataclasses.replace(outfits[i], id=new)
+        client = o.get("client_id")
+        if isinstance(client, str) and client:
+            mapping[client] = new
+    default = data.get("default_outfit")
+    if default is not None and (not isinstance(default, str) or default not in {o.id for o in outfits} | set(mapping)):
+        raise RequestError(f"default_outfit {default!r} isn't one of its outfits")
+    default = mapping.get(default, default) if default else None
+    char = Character(id=cid, name=name, prompt=_opt_text(data, "prompt", "character"),
+                     negative=_opt_text(data, "negative", "character"), loras=loras, disabled_loras=disabled,
+                     description=_opt_text(data, "description", "character"), tags=[t for t in tags if t],
+                     notes=_opt_text(data, "notes", "character"), outfits=outfits, default_outfit=default,
+                     cover=existing.cover if existing else None, path=existing.path if existing else None)
+    return char, mapping
+
+
+def pack_from_json(data: Any, pid: str = "") -> Pack:
+    """A LoRA pack from a client's JSON ({name, description, chain: [[name, strength, enabled]]})."""
+    if not isinstance(data, dict):
+        raise RequestError("a pack must be an object")
+    name = data.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise RequestError("a pack needs a name")
+    chain_raw = data.get("chain") or []
+    if not isinstance(chain_raw, list):
+        raise RequestError("chain must be a list of [name, strength, enabled]")
+    chain = []
+    for x in chain_raw:
+        if not (isinstance(x, list) and len(x) == 3 and isinstance(x[2], bool)):
+            raise RequestError("chain must be a list of [name, strength, enabled]")
+        chain.append((_lora_name(x[0], RequestError), _number(x[1], "a LoRA strength"), x[2]))
+    return Pack(id=pid, name=_clean_text(name.strip(), "name", multiline=False),
+                description=_opt_text(data, "description", "pack", multiline=False), chain=chain)
 
 
 def _text(req: dict, key: str) -> Optional[str]:
