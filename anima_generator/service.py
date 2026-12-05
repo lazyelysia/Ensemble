@@ -92,14 +92,20 @@ class Events:
 def read_params(path: Path) -> Tuple[str, str, str]:
     """The image's A1111 ``parameters`` text, character id and outfit id ("" if none). PIL
     reads only the header here."""
+    return read_header(path)[:3]  # type: ignore[return-value]
+
+
+def read_header(path: Path) -> Tuple[str, str, str, int, int]:
+    """``read_params`` plus the image's width and height (0, 0 if it can't be read)."""
     from PIL import Image
     try:
         with Image.open(path) as im:
             info = im.info
             values = [info.get(k) for k in ("parameters", characters.PNG_KEY, characters.OUTFIT_KEY)]
+            w, h = im.size
     except OSError:
-        return "", "", ""
-    return tuple(v if isinstance(v, str) else "" for v in values)  # type: ignore[return-value]
+        return "", "", "", 0, 0
+    return (*(v if isinstance(v, str) else "" for v in values), w, h)  # type: ignore[return-value]
 
 
 # ====================================================================== jobs
@@ -545,6 +551,7 @@ class ImageIndex:
         self._seq = 0
         self._cache: Dict[str, dict] = {}
         self._cache_loaded = False
+        self._cache_dirty = False
         self._scanned = False
 
     # ------------------------------------------------------------------ ids
@@ -617,6 +624,11 @@ class ImageIndex:
             if not self._scanned:
                 self.scan()
             return sorted(self._entries.values(), key=lambda e: e["mtime"], reverse=True)
+
+    def snapshot(self) -> Tuple[List[dict], str]:
+        """``listing()`` and the cursor it is current at, taken together (scans first if needed)."""
+        with self._lock:
+            return self.listing(), self.cursor
 
     def changes(self, cursor: str, limit: int = 500) -> Tuple[List[dict], str, bool]:
         """Changes after ``cursor``: ([{seq, op: add|remove, id, entry|sha256}], next cursor, more?).
@@ -742,13 +754,15 @@ class ImageIndex:
                 sha = _sha256(path)
             except OSError:
                 return None
-            params, char, outfit = read_params(path)
-            meta = {"size": st.st_size, "mtime": st.st_mtime, "sha256": sha,
-                    "params": params, "character": char, "outfit": outfit}
+            params, char, outfit, w, h = read_header(path)
+            meta = {"size": st.st_size, "mtime": st.st_mtime, "sha256": sha, "params": params,
+                    "character": char, "outfit": outfit, "width": w, "height": h}
             self._cache[key] = meta
+            self._cache_dirty = True
         params = meta["params"]
         return {"id": iid, "character": meta["character"] or None, "outfit": meta["outfit"] or None,
-                "size": meta["size"], "mtime": meta["mtime"], "sha256": meta["sha256"], "params": params,
+                "size": meta["size"], "mtime": meta["mtime"], "sha256": meta["sha256"],
+                "width": meta.get("width", 0), "height": meta.get("height", 0), "params": params,
                 "refined": "Denoising strength:" in params or is_refined(str(path), {}),
                 "loras": "<lora:" in params}
 
@@ -765,7 +779,12 @@ class ImageIndex:
 
     def _save_cache(self) -> None:
         live = set(self._paths.values())
-        self._cache = {k: v for k, v in self._cache.items() if k in live}
+        if len(self._cache) != len(live) or not live.issuperset(self._cache):
+            self._cache = {k: v for k, v in self._cache.items() if k in live}
+            self._cache_dirty = True
+        if not self._cache_dirty:
+            return
+        self._cache_dirty = False
         try:
             self.cache_file.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.cache_file.with_name(f".{self.cache_file.name}.tmp")

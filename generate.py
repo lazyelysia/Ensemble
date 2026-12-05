@@ -9,6 +9,7 @@
     ./generate.py "rooftop at dawn" -C nyx --outfit casual   # ... wearing one of its outfits
     ./generate.py --list trash                    # the GUI's Recently deleted images and their size
     ./generate.py --empty-trash --older-than 30   # delete images trashed over 30 days ago for good
+    ./generate.py --serve                         # run headless for the phone app (LAN, HTTPS, paired devices)
 
 Settings come from the workflow JSON, then the config file (config.ini, see
 anima_generator/settings.py), then these flags. Model, LoRA and VAE names may be
@@ -118,6 +119,13 @@ def main() -> int:
     t.add_argument("--older-than", type=float, metavar="DAYS",
                    help="with --empty-trash or --list trash: only images trashed more than DAYS days ago")
     t.add_argument("-y", "--yes", action="store_true", help="with --empty-trash: don't ask")
+    s = ap.add_argument_group("phone server (see anima_generator/server.py)")
+    s.add_argument("--serve", action="store_true",
+                   help="start the engine and serve the phone app over HTTPS on the local network until Ctrl+C; "
+                        "prints a pairing code")
+    s.add_argument("--port", type=int, default=None, help="with --serve: port (default 8765)")
+    s.add_argument("--host", default=None,
+                   help="with --serve: address to listen on (default: this PC's LAN address, plus 127.0.0.1)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the populated workflow JSON and exit, without loading ComfyUI "
                          "(names are not resolved)")
@@ -135,6 +143,13 @@ def main() -> int:
         ap.error("--older-than goes with --empty-trash or --list trash")
     if a.older_than is not None and a.older_than < 0:
         ap.error("--older-than must be 0 or more")
+    if a.serve:
+        if a.prompt is not None or a.list or a.img2img or a.character or a.empty_trash:
+            ap.error("--serve doesn't combine with generating, lists or the trash")
+        from anima_generator import server
+        return server.serve(a.config, a.comfy_dir, a.port or server.DEFAULT_PORT, a.host, a.verbose, a.fast_disk)
+    if (a.port is not None or a.host is not None) and not a.serve:
+        ap.error("--port and --host go with --serve")
     if a.list == "trash" or a.empty_trash:
         if a.list and a.list != "trash" or a.prompt is not None or a.img2img or a.character:
             ap.error("--list trash and --empty-trash don't combine with generating or other lists")

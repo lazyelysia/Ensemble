@@ -272,6 +272,25 @@ PNGs go to `./output/` by default and carry two text chunks:
 - `prompt`: the submitted ComfyUI API workflow, so the PNG can be dragged back into ComfyUI.
   Civitai's A1111 parser runs first and accepts an embedded ComfyUI graph alongside it.
 
+## Phone server (work in progress)
+
+A companion phone app is planned that drives this PC over the local network. Its server works already, read-only
+so far (config, model lists, characters, LoRA packs, the gallery with thumbnails, the trash):
+
+```sh
+./run.sh --serve                   # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765
+./run.sh --serve --port 9000 --host 0.0.0.0
+```
+
+- **HTTPS only**, with a self-signed certificate made on first run; the app pins its fingerprint, which the
+  pairing code carries.
+- **Pairing:** `--serve` prints a one-time pairing code and a link (and a QR code if `segno` is installed:
+  `<your [ENGINE] python> -m pip install --target deps segno`). A code works once, for 10 minutes; press Enter for a
+  new one. Each paired device gets its own token; only a hash of it is stored.
+- The certificate, key and paired devices live in `~/.config/anima-generator/server/`, never in the project.
+  Delete `devices.json` there to unpair everything.
+- The API is described at the top of `anima_generator/server.py` (`/api/v1/...`).
+
 ## Library use
 
 ```python
