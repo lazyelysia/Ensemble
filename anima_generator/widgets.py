@@ -15,10 +15,10 @@ from typing import Dict, List, Optional, Tuple
 from PySide6.QtCore import (QEvent, QItemSelection, QItemSelectionModel, QModelIndex, QObject, QPersistentModelIndex,
                             QPoint, QPointF, QRect, QRectF, QSize, QSortFilterProxyModel, Qt, QThreadPool, QTimer,
                             Signal)
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QBrush, QColor, QFont, QImage, QImageReader, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGraphicsOpacityEffect,
                                QGridLayout,
-                               QHBoxLayout, QLabel, QListView, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
+                               QHBoxLayout, QLabel, QListView, QMenu, QProgressBar, QPushButton, QSizePolicy, QSlider, QSpinBox,
                                QStyle, QStyledItemDelegate, QStyleOptionViewItem, QToolButton, QVBoxLayout, QWidget)
 
 from . import theme
@@ -1572,6 +1572,54 @@ class DetailsPanel(QWidget):
 
 
 # ====================================================================== LoRA chain
+class FolderCombo(QComboBox):
+    """A combo whose popup is a cascading menu: items whose data is a path ("a/b/x.safetensors")
+    sit in a submenu per folder, each folder with a › that opens it to the side. Folders come
+    before files, both in name order. The closed combo still shows the item's full text."""
+
+    def showPopup(self) -> None:
+        menu = QMenu(self)
+        menu.setMinimumWidth(self.width())
+        group = QActionGroup(menu)
+        tree: dict = {}  # folder name -> subtree; "" -> [(leaf text, index)]
+        loose = []       # items that aren't installed files ("x (not found)"): listed first
+        for i in range(self.count()):
+            data = self.itemData(i)
+            if not isinstance(data, str) or self.itemText(i).endswith("(not found)"):
+                loose.append((self.itemText(i), i))
+                continue
+            *folders, leaf = re.split(r"[\\/]", data)
+            node = tree
+            for folder in folders:
+                node = node.setdefault(folder, {})
+            node.setdefault("", []).append((display_name(leaf), i))
+        folder_icon = theme.icon("folder", theme.TEXT2, size=16)
+
+        def add_item(m: QMenu, text: str, i: int) -> None:
+            a = QAction(text, m, checkable=True, checked=i == self.currentIndex())
+            a.setToolTip(str(self.itemData(i, Qt.ItemDataRole.ToolTipRole) or ""))
+            a.triggered.connect(lambda _=False, i=i: self.setCurrentIndex(i))
+            group.addAction(a)
+            m.addAction(a)
+
+        def build(m: QMenu, node: dict) -> None:
+            m.setFont(self.font())
+            m.setToolTipsVisible(True)
+            for folder in sorted((k for k in node if k), key=str.casefold):
+                build(m.addMenu(folder_icon, folder), node[folder])
+            for text, i in sorted(node.get("", []), key=lambda t: t[0].casefold()):
+                add_item(m, text, i)
+
+        for text, i in loose:
+            add_item(menu, text, i)
+        if loose and tree:
+            menu.addSeparator()
+        build(menu, tree)
+        if menu.isEmpty():
+            menu.addAction("No LoRAs installed").setEnabled(False)
+        menu.exec(self.mapToGlobal(QPoint(0, self.height() + 2)))
+
+
 class LoraChain(Card):
     """Ordered (LoRA, strength) rows, each with an on/off switch. A switched-off row keeps
     its place and strength but isn't applied: ``chain()`` is what's applied, ``full_chain()``
@@ -1644,7 +1692,7 @@ class LoraChain(Card):
         row.switch.toggled.connect(lambda _on: self._toggled(row))
         top.addWidget(row.switch)
         top.addSpacing(6)
-        row.combo = QComboBox()
+        row.combo = FolderCombo()
         row.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         row.combo.setMinimumContentsLength(10)
         row.combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)

@@ -331,6 +331,7 @@ QMenu { background: @CARD; color: @TEXT; border: 1px solid @RAISED_BORDER; borde
 QMenu::item { padding: 7px 18px 7px 12px; border-radius: 6px; }
 QMenu::item:selected { background: @HOVER; }
 QMenu::item:disabled { color: @DISABLED; }
+QMenu::right-arrow { image: url("@ASSETS/chevron-right.svg"); width: 14px; height: 14px; margin-right: 4px; }
 QMenu::separator { height: 1px; background: #262e39; margin: 5px 8px; }
 
 QMessageBox { background: @PANEL; }
