@@ -18,7 +18,7 @@ Security:
 State (certificate, key, devices) lives in ``~/.config/anima-generator/server/``, never in the
 project folder.
 
-API v1 (read-only so far; see notes/plans/android-app.md):
+API v1 (see notes/plans/android-app.md):
 
     GET  /api/v1/info                     app, api version, PC name, engine state (no auth)
     POST /api/v1/pair                     {"code", "device"} -> {"token", "device_id"} (no auth)
@@ -32,6 +32,11 @@ API v1 (read-only so far; see notes/plans/android-app.md):
     GET  /api/v1/images/{id}/thumb?w=     JPEG, short side w (64-1024, default 256)
     GET  /api/v1/images/{id}              the original file, metadata intact
     GET  /api/v1/trash                    [trash entry]; GET trash/{name}/thumb?w=
+    POST /api/v1/jobs                     a job request (service.job_from_request) -> {"id", "job"}
+    GET  /api/v1/jobs                     {"jobs": [job, the running one first], "busy", "waiting"}
+    DELETE /api/v1/jobs                   cancel the running job and everything queued (anyone's)
+    DELETE /api/v1/jobs/{id}              cancel one job
+    GET  /api/v1/events                   WebSocket of JSON events (see ``Broadcaster``); starts with "hello"
 """
 
 from __future__ import annotations
@@ -55,7 +60,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from . import characters
 from .characters import Character
 from .lorapacks import Pack
-from .service import (CACHE_DIR, IMAGE_SUFFIXES, CursorExpired, ImageIndex, JobRunner, Library)
+from .service import (CACHE_DIR, IMAGE_SUFFIXES, CursorExpired, GenerateJob, ImageIndex, JobRequestError,
+                      JobRunner, Library, RefineJob, describe_job, job_from_request)
 from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
 
 API_VERSION = 1
@@ -235,6 +241,8 @@ class Hub:
         self.engine_state = "none" if runner is None else "starting"
         self.engine_error = ""
         self.lists: Dict[str, List[str]] = {}
+        self.busy, self.waiting = False, 0
+        self.progress: Dict[str, Any] = {"value": 0, "max": 0, "status": ""}  # of the running job
         if runner is not None:
             runner.events.subscribe(self._on_runner)
             index.attach(library.events, runner.events)
@@ -249,6 +257,25 @@ class Hub:
             self.lists = dict(ev["lists"])
         elif t == "start_failed":
             self.engine_state, self.engine_error = "failed", ev["message"]
+        elif t == "state":
+            self.busy, self.waiting = ev["busy"], ev["waiting"]
+        elif t == "job_started":
+            self.progress = {"value": 0, "max": 0, "status": ""}
+        elif t == "progress":
+            self.progress = {**self.progress, "value": ev["value"], "max": ev["max"]}
+        elif t == "status":
+            self.progress = {**self.progress, "status": ev["text"]}
+
+    def jobs_json(self) -> List[dict]:
+        if self.runner is None:
+            return []
+        out = []
+        for job, running in self.runner.jobs():
+            j = job_json(job, self.index, running)
+            if running:
+                j["progress"] = dict(self.progress)
+            out.append(j)
+        return out
 
 
 # ====================================================================== JSON views
@@ -284,6 +311,19 @@ def character_json(c: Character) -> dict:
             "negative": c.negative, "loras": loras, "disabled_loras": disabled, "notes": c.notes,
             "outfits": outfits, "default_outfit": c.default_outfit if c.default() else None,
             "has_cover": c.cover_path() is not None, "rev": character_rev(c)}
+
+
+def job_json(job, index: ImageIndex, running: bool = False) -> dict:
+    """A job for the phone: id, kind, who sent it, the queue list's title and detail, and its inputs."""
+    title, detail = describe_job(job)
+    out = {"id": job.id, "kind": "refine" if isinstance(job, RefineJob) else "generate", "source": job.source,
+           "title": title, "detail": detail, "running": running, "seed": job.seed}
+    if isinstance(job, GenerateJob):
+        out.update(count=job.count, upscale=job.upscale, character=job.character.id if job.character else None,
+                   outfit=job.outfit.id if job.outfit else None)
+    else:
+        out["image"] = index.image_id(job.path)
+    return out
 
 
 def pack_json(p: Pack) -> dict:
@@ -329,6 +369,126 @@ def make_thumb(path: Path, width: int, cache_key: str) -> bytes:
     except OSError:
         logging.warning("could not cache thumbnail %s", cached)
     return data
+
+
+# ====================================================================== events
+class _Client:
+    """One WebSocket and the messages waiting for it (used on the server's loop only)."""
+
+    def __init__(self, ws, size: int) -> None:
+        self.ws = ws
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=size)
+
+
+class Broadcaster:
+    """Turns the hub's events (runner, library, index; raised on any thread) into JSON messages and
+    hands each to every connected WebSocket's queue on the server's loop. A client that falls too
+    far behind is disconnected (it reconnects and catches up from "hello" and the image cursor).
+
+    Messages (``type``): hello (api, engine, cursor, jobs, busy, waiting) · engine (state, error) ·
+    queue (busy, waiting) · job_queued / job_started (job) · jobs_dropped (ids) · progress (job_id,
+    value, max, status) · job_finished (job_id, outcome, message) · job_image (job_id, image: id) ·
+    job_error (job_id, message) · image_added (entry, seq) · image_removed (id, sha256, seq) ·
+    character_changed (id, rev or null when deleted) · pack_changed (id, deleted) · config_changed ·
+    models_changed · trash_changed.
+    """
+
+    QUEUE = 500  # messages a client may lag behind
+
+    def __init__(self, hub: Hub) -> None:
+        self.hub = hub
+        self.loop: Optional[asyncio.AbstractEventLoop] = None
+        self.clients: set = set()   # _Client per WebSocket (touched on the loop only)
+        self._unsubscribe: List[Callable[[], None]] = []
+        self._job: Optional[str] = None  # the running job's id, for progress messages
+        self._status = ""
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.loop = loop
+        if self.hub.runner is not None:
+            self._unsubscribe.append(self.hub.runner.events.subscribe(self._on_runner))
+        self._unsubscribe.append(self.hub.library.events.subscribe(self._on_library))
+        self._unsubscribe.append(self.hub.index.events.subscribe(self._on_index))
+
+    def stop(self) -> None:
+        for fn in self._unsubscribe:
+            fn()
+        self._unsubscribe.clear()
+
+    def hello(self) -> dict:
+        return {"type": "hello", "api": API_VERSION, "engine": self.hub.engine_state, "cursor": self.hub.index.cursor,
+                "jobs": self.hub.jobs_json(), "busy": self.hub.busy, "waiting": self.hub.waiting}
+
+    def send(self, msg: dict) -> None:
+        """From any thread."""
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._fan_out, msg)
+            except RuntimeError:  # loop closing
+                pass
+
+    def _fan_out(self, msg: dict) -> None:
+        for c in list(self.clients):
+            if c.queue.full():  # too far behind: drop it; it reconnects and catches up
+                self.clients.discard(c)
+                asyncio.ensure_future(c.ws.close(code=4000, message=b"too far behind; reconnect"))
+                continue
+            c.queue.put_nowait(msg)
+
+    # ------------------------------------------------------------------ translation
+    def _on_runner(self, ev: dict) -> None:
+        t = ev["type"]
+        job = ev.get("job")
+        if t == "ready":
+            self.send({"type": "engine", "state": "ready", "error": None})
+            self.send({"type": "models_changed"})
+        elif t == "start_failed":
+            self.send({"type": "engine", "state": "failed", "error": ev["message"]})
+        elif t == "lists_refreshed" and ev["lists"]:
+            self.send({"type": "models_changed"})
+        elif t == "state":
+            self.send({"type": "queue", "busy": ev["busy"], "waiting": ev["waiting"]})
+        elif t == "job_queued":
+            self.send({"type": "job_queued", "job": job_json(job, self.hub.index)})
+        elif t == "jobs_dropped":
+            self.send({"type": "jobs_dropped", "ids": [j.id for j in ev["jobs"]]})
+        elif t == "job_started":
+            self._job, self._status = job.id, ""
+            self.send({"type": "job_started", "job": job_json(job, self.hub.index, running=True)})
+        elif t == "status":
+            self._status = ev["text"]
+        elif t == "progress" and self._job:
+            self.send({"type": "progress", "job_id": self._job, "value": ev["value"], "max": ev["max"],
+                       "status": self._status})
+        elif t == "image_saved":
+            self.send({"type": "job_image", "job_id": job.id if job else None,
+                       "image": self.hub.index.image_id(ev["path"])})
+        elif t == "error" and job is not None:
+            self.send({"type": "job_error", "job_id": job.id, "message": ev["message"]})
+        elif t == "job_finished":
+            self._job = None
+            self.send({"type": "job_finished", "job_id": job.id, "outcome": ev["outcome"], "message": ev["message"]})
+
+    def _on_library(self, ev: dict) -> None:
+        t = ev["type"]
+        if t == "character_saved":
+            c = ev["character"]
+            self.send({"type": "character_changed", "id": c.id, "rev": character_rev(c)})
+        elif t == "character_deleted":
+            self.send({"type": "character_changed", "id": ev["character"].id, "rev": None})
+        elif t in ("pack_saved", "pack_deleted"):
+            self.send({"type": "pack_changed", "id": ev["pack"].id, "deleted": t == "pack_deleted"})
+        elif t == "config_changed":
+            self.send({"type": "config_changed"})
+        if t in ("images_trashed", "images_restored", "trash_deleted"):
+            self.send({"type": "trash_changed"})
+
+    def _on_index(self, ev: dict) -> None:
+        if ev["type"] == "image_added":
+            self.send({"type": "image_added", "entry": ev["entry"], "seq": ev["seq"]})
+        elif ev["type"] == "image_removed":
+            self.send({"type": "image_removed", "id": ev["id"], "sha256": ev["sha256"], "seq": ev["seq"]})
 
 
 # ====================================================================== the app
@@ -529,7 +689,77 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
         data = await blocking(make_thumb, p, w, key)
         return web.Response(body=data, content_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
 
+    # ------------------------------------------------------------------ jobs
+    def need_runner():
+        if hub.runner is None:
+            raise web.HTTPServiceUnavailable(reason="this server doesn't generate")
+        if hub.engine_state == "failed":
+            raise web.HTTPServiceUnavailable(reason=f"engine failed: {hub.engine_error}")
+
+    async def post_job(request):
+        need_runner()
+        try:
+            body = await request.json()
+        except ValueError:
+            return error(400, "expected JSON")
+        device = request["device"]["name"]
+        try:
+            job = await blocking(job_from_request, body, hub.library, hub.index, device)
+        except JobRequestError as e:
+            return error(400, str(e))
+        hub.runner.submit(job)
+        return web.json_response({"id": job.id, "job": job_json(job, hub.index)}, status=201)
+
+    async def list_jobs(request):
+        return web.json_response({"jobs": hub.jobs_json(), "busy": hub.busy, "waiting": hub.waiting})
+
+    async def cancel_all(request):
+        need_runner()
+        hub.runner.cancel()
+        return web.json_response({"cancelled": True})
+
+    async def cancel_one(request):
+        need_runner()
+        if not hub.runner.cancel_job(request.match_info["id"]):
+            return error(404, "no such job (finished already?)")
+        return web.json_response({"cancelled": True})
+
+    # ------------------------------------------------------------------ events
+    async def events(request):
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(request)
+        client = _Client(ws, Broadcaster.QUEUE)
+        broadcaster.clients.add(client)  # before hello, so nothing raised meanwhile is missed
+        await ws.send_json(broadcaster.hello())
+
+        async def writer():
+            while not ws.closed:
+                await ws.send_json(await client.queue.get())
+
+        task = asyncio.create_task(writer())
+        try:
+            async for _msg in ws:  # the phone sends nothing yet; this ends when it disconnects
+                pass
+        finally:
+            broadcaster.clients.discard(client)
+            task.cancel()
+        return ws
+
+    broadcaster = Broadcaster(hub)
+
+    async def on_startup(app):
+        broadcaster.start(asyncio.get_running_loop())
+
+    async def on_shutdown(app):
+        broadcaster.stop()
+        for c in list(broadcaster.clients):
+            broadcaster.clients.discard(c)
+            await c.ws.close(code=1001, message=b"server shutting down")
+
     app = web.Application(middlewares=[guard], client_max_size=1 << 20)
+    app["broadcaster"] = broadcaster
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     v = "/api/v1"
     app.router.add_get(f"{v}/info", info)
     app.router.add_post(f"{v}/pair", pair)
@@ -546,6 +776,11 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
     app.router.add_get(f"{v}/images/{{id:.+}}", image_file)
     app.router.add_get(f"{v}/trash", list_trash)
     app.router.add_get(f"{v}/trash/{{name}}/thumb", trash_thumb)
+    app.router.add_post(f"{v}/jobs", post_job)
+    app.router.add_get(f"{v}/jobs", list_jobs)
+    app.router.add_delete(f"{v}/jobs", cancel_all)
+    app.router.add_delete(f"{v}/jobs/{{id}}", cancel_one)
+    app.router.add_get(f"{v}/events", events)
     return app
 
 

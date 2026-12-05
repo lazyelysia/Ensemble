@@ -149,20 +149,37 @@ class Cancelled(Exception):
     pass
 
 
+def describe_job(job: Job) -> Tuple[str, str]:
+    """(title, detail) for a queue list: "2 × txt2img + upscale · Nyx (Casual)", "seeds 5–6 · 832×1216"."""
+    if isinstance(job, RefineJob):
+        return "Upscale / refine", job.path.name
+    title = (f"{job.count} × txt2img" if job.count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
+    if job.character:
+        title += f" · {job.character.name}" + (f" ({job.outfit.name})" if job.outfit else "")
+    last = (job.seed + job.count - 1) % (MAX_SEED + 1)
+    seeds = f"seeds {job.seed}–{last}" if job.count > 1 else f"seed {job.seed}"
+    s = job.settings
+    return title, f"{seeds} · {s.width}×{s.height}" if s.width and s.height else seeds
+
+
 class JobRunner:
     """Owns the Engine. ``run()`` (on a thread of its own) starts ComfyUI, then runs queued jobs
     until ``stop()``. Every other method may be called from any thread.
 
     Events: ``ready`` (lists), ``start_failed`` (message), ``lists_refreshed`` (lists, {} on failure),
-    ``state`` (busy, waiting), ``job_started`` (job), ``status`` (text), ``progress`` (value, max; max 0
-    = busy), ``image_saved`` (path, image: PIL, job), ``warning`` (message), ``error`` (message,
-    details), ``job_finished`` (job, outcome: done / cancelled / failed, message).
+    ``state`` (busy, waiting), ``job_queued`` (job), ``jobs_dropped`` (jobs: cancelled before they
+    started), ``job_started`` (job), ``status`` (text), ``progress`` (value, max; max 0 = busy),
+    ``image_saved`` (path, image: PIL, job), ``warning`` (message, job or None), ``error`` (message,
+    details, job or None), ``job_finished`` (job, outcome: done / cancelled / failed, message).
     """
 
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
         self.events = Events()
-        self._cond = threading.Condition()
+        # Queue changes are announced while this (reentrant) lock is held, so job_queued, job_started,
+        # jobs_dropped, job_finished and state reach listeners in the order they happened, whichever
+        # thread caused them. Listeners must be quick (they hand off to their own thread or loop).
+        self._cond = threading.Condition(threading.RLock())
         self._pending: Deque[Job] = collections.deque()
         self._seq: Dict[str, int] = {}     # job id -> submit order (cancel-all drops everything below a mark)
         self._next_seq = 1
@@ -182,20 +199,25 @@ class JobRunner:
             self._seq[job.id] = self._next_seq
             self._next_seq += 1
             self._pending.append(job)
-            busy, waiting = self._current is not None, len(self._pending)
             self._cond.notify()
-        self.events.emit("state", busy=busy, waiting=waiting)
+            self.events.emit("job_queued", job=job)
+            self.events.emit("state", busy=self._current is not None, waiting=len(self._pending))
         return job.id
 
     def cancel(self) -> None:
         """Cancel the running job and everything queued."""
         with self._cond:
             self._cancel_below = self._next_seq
+            dropped = list(self._pending)
             self._pending.clear()
+            for j in dropped:
+                self._seq.pop(j.id, None)
             running = self._current is not None
+            if dropped:
+                self.events.emit("jobs_dropped", jobs=dropped)
+            self.events.emit("state", busy=running, waiting=0)
         if running:
             self.engine.interrupt()  # only once started: interrupt() imports ComfyUI
-        self.events.emit("state", busy=running, waiting=0)
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel one job, queued or running. False if there is no such job."""
@@ -208,11 +230,12 @@ class JobRunner:
                 if job is None:
                     return False
                 self._pending.remove(job)
+                self._seq.pop(job.id, None)
                 running = False
-            busy, waiting = self._current is not None, len(self._pending)
+                self.events.emit("jobs_dropped", jobs=[job])
+                self.events.emit("state", busy=self._current is not None, waiting=len(self._pending))
         if running:
             self.engine.interrupt()
-        self.events.emit("state", busy=busy, waiting=waiting)
         return True
 
     def jobs(self) -> List[Tuple[Job, bool]]:
@@ -237,7 +260,7 @@ class JobRunner:
             except Exception as ex:
                 logging.exception("rescanning the model folders failed")
                 self.events.emit("error", message=f"Could not refresh the model lists: {type(ex).__name__}: {ex}",
-                                 details="")
+                                 details="", job=None)
                 self.events.emit("lists_refreshed", lists={})
         threading.Thread(target=scan, name="rescan-models", daemon=True).start()
 
@@ -262,6 +285,8 @@ class JobRunner:
             if self._is_cancelled(job):
                 return job  # skipped by the caller
             self._current = job
+            self.events.emit("job_started", job=job)
+            self.events.emit("state", busy=True, waiting=len(self._pending))
             return job
 
     def _is_cancelled(self, job: Job) -> bool:
@@ -286,8 +311,6 @@ class JobRunner:
                 if self._current is not job:
                     self._forget(job)
                     continue
-                self.events.emit("job_started", job=job)
-                self.events.emit("state", busy=True, waiting=len(self._pending))
                 t0 = time.perf_counter()
                 outcome, message = "failed", "Failed"
                 try:
@@ -301,18 +324,17 @@ class JobRunner:
                         outcome, message = "cancelled", "Cancelled"
                     else:
                         msg = str(ex)
-                        self.events.emit("error", message=msg.split("\n", 1)[0], details=msg)
+                        self.events.emit("error", message=msg.split("\n", 1)[0], details=msg, job=job)
                 except Exception as ex:
                     logging.exception("job failed")
-                    self.events.emit("error", message=f"{type(ex).__name__}: {ex}", details="")
+                    self.events.emit("error", message=f"{type(ex).__name__}: {ex}", details="", job=job)
                 finally:
                     with self._cond:
                         self._current = None
-                        waiting = len(self._pending)
-                    self._forget(job)
-                    self.events.emit("job_finished", job=job, outcome=outcome, message=message)
-                    self.events.emit("progress", value=0, max=1)
-                    self.events.emit("state", busy=False, waiting=waiting)
+                        self._forget(job)
+                        self.events.emit("job_finished", job=job, outcome=outcome, message=message)
+                        self.events.emit("progress", value=0, max=1)
+                        self.events.emit("state", busy=False, waiting=len(self._pending))
         finally:
             self.engine.shutdown()
 
@@ -381,11 +403,12 @@ class JobRunner:
         s = resolve_names(job.settings, self.engine.list_models)
         s = inherit(s, src, keep_model=not job.use_image_models, keep_loras=not job.use_image_models,
                     list_files=self.engine.list_models,
-                    warn=lambda m: self.events.emit("warning", message=m))
+                    warn=lambda m: self.events.emit("warning", message=m, job=job))
         if src.positive is not None:
             prompt, negative, use_template = src.positive, src.negative, False
         else:
-            self.events.emit("warning", message=f"{job.path.name}: no prompt stored in the image; using the form's")
+            self.events.emit("warning", message=f"{job.path.name}: no prompt stored in the image; using the form's",
+                             job=job)
             prompt, negative, use_template = job.prompt, job.negative, job.use_template
         seed = src.seed if src.seed is not None else job.seed
         wf = populate(load_workflow(s.img2img_workflow or DEFAULT_IMG2IMG_WORKFLOW), s, prompt, negative, seed,

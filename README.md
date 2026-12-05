@@ -274,8 +274,10 @@ PNGs go to `./output/` by default and carry two text chunks:
 
 ## Phone server (work in progress)
 
-A companion phone app is planned that drives this PC over the local network. Its server works already, read-only
-so far (config, model lists, characters, LoRA packs, the gallery with thumbnails, the trash):
+A companion phone app is planned that drives this PC over the local network. Its server works already: it serves
+the config, model lists, characters, LoRA packs, the gallery with thumbnails and the trash, takes generate and
+refine jobs (they share one queue with the desktop app) and streams progress and changes over a WebSocket. Editing
+from the phone comes next.
 
 ```sh
 ./run.sh --serve                   # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765

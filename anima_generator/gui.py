@@ -66,7 +66,7 @@ from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, OutfitRole, 
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
 from .service import (FORM_FIELDS, IMAGE_SUFFIXES, MAX_SEED, GenerateJob, JobRunner, Library, RefineJob,
-                      read_params)
+                      describe_job, read_params)
 from .trash import Trash
 
 APP_NAME = "anima-generator"
@@ -87,10 +87,12 @@ class Worker(QThread):
     lists_refreshed = Signal(dict)  # the same, after refresh_lists() ({} if the rescan failed)
     start_failed = Signal(str)
     state = Signal(bool, int)       # busy, jobs waiting
+    job_queued = Signal(object)     # the job (this window's or a phone's)
+    jobs_dropped = Signal(list)     # ids of queued jobs cancelled before they started
     job_started = Signal(str)       # job id
     status = Signal(str)
     progress = Signal(int, int)     # value, max (max 0: busy indicator)
-    image_ready = Signal(str, QImage)
+    image_ready = Signal(str, QImage, bool)  # path, image, made by this window's job (else a phone's)
     warning = Signal(str)
     error = Signal(str, str)        # message, details
     job_finished = Signal(str)
@@ -128,6 +130,10 @@ class Worker(QThread):
             self.start_failed.emit(ev["message"])
         elif t == "state":
             self.state.emit(ev["busy"], ev["waiting"])
+        elif t == "job_queued":
+            self.job_queued.emit(ev["job"])
+        elif t == "jobs_dropped":
+            self.jobs_dropped.emit([j.id for j in ev["jobs"]])
         elif t == "job_started":
             self.job_started.emit(ev["job"].id)
         elif t == "status":
@@ -135,13 +141,26 @@ class Worker(QThread):
         elif t == "progress":
             self.progress.emit(ev["value"], ev["max"])
         elif t == "image_saved":
-            self.image_ready.emit(str(ev["path"]), pil_to_qimage(ev["image"]))
+            self.image_ready.emit(str(ev["path"]), pil_to_qimage(ev["image"]), _own(ev.get("job")))
         elif t == "warning":
             self.warning.emit(ev["message"])
         elif t == "error":
-            self.error.emit(ev["message"], ev["details"])
+            job = ev.get("job")
+            if _own(job):
+                self.error.emit(ev["message"], ev["details"])
+            else:  # a phone's job: no dialog on the PC
+                self.warning.emit(f"{job.source}'s job failed: {ev['message']}")
         elif t == "job_finished":
-            self.job_finished.emit(ev["message"])
+            job = ev["job"]
+            if _own(job):
+                self.job_finished.emit(ev["message"])
+            elif ev["outcome"] != "failed":  # a failure was reported with its reason already
+                self.job_finished.emit(f"{job.source}'s job: {ev['message']}")
+
+
+def _own(job) -> bool:
+    """True for this window's jobs (and for events with no job), False for a phone's."""
+    return job is None or job.source == "desktop"
 
 
 class LibraryEvents(QObject):
@@ -272,6 +291,8 @@ class MainWindow(QMainWindow):
         w.lists_refreshed.connect(self._on_lists_refreshed)
         w.start_failed.connect(self._on_start_failed)
         w.state.connect(self._on_state)
+        w.job_queued.connect(self._on_job_queued)
+        w.jobs_dropped.connect(self._on_jobs_dropped)
         w.job_started.connect(self._on_job_started)
         w.status.connect(self._on_status)
         w.progress.connect(self.progress_card.set_progress)
@@ -1614,12 +1635,7 @@ class MainWindow(QMainWindow):
                           seed, count, self.use_template.isChecked(), self.upscale.isChecked(),
                           self._out_dir_for(self.character.id if self.character else None), self.character,
                           self.outfit if self.character else None)
-        self.worker.submit(job)
-        seeds = f"seeds {seed}–{(seed + count - 1) % (MAX_SEED + 1)}" if count > 1 else f"seed {seed}"
-        title = (f"{count} × txt2img" if count > 1 else "txt2img") + (" + upscale" if job.upscale else "")
-        if self.character:
-            title += f" · {self.character.name}" + (f" ({self.outfit.name})" if self.outfit else "")
-        self._track(job.id, title, f"{seeds} · {self.width_.value()}×{self.height_.value()}")
+        self.worker.submit(job)  # the queue tab lists it in _on_job_queued
 
     def refine_selected(self) -> None:
         path = self.current_path
@@ -1632,7 +1648,6 @@ class MainWindow(QMainWindow):
                         self._next_seed(), self.use_template.isChecked(), self.use_image_models.isChecked(),
                         self._out_dir_for(cid or None))
         self.worker.submit(job)
-        self._track(job.id, "Upscale / refine", Path(path).name)
 
     def cancel(self) -> None:
         if self.busy or self.queued:
@@ -1896,6 +1911,18 @@ class MainWindow(QMainWindow):
             j["running"] = j["id"] == job_id
         self._refresh_queue()
 
+    def _on_job_queued(self, job) -> None:
+        """Every queued job, this window's or a phone's (marked with the device's name)."""
+        title, sub = describe_job(job)
+        if job.source != "desktop":
+            title += f" · from {job.source}"
+        self._track(job.id, title, sub)
+
+    def _on_jobs_dropped(self, ids: list) -> None:
+        gone = set(ids)
+        self.jobs = [j for j in self.jobs if j["id"] not in gone]
+        self._refresh_queue()
+
     def _track(self, job_id: str, title: str, sub: str) -> None:
         if not any(j["id"] == job_id for j in self.jobs):
             self.jobs.append({"id": job_id, "title": title, "sub": sub, "running": False})
@@ -1930,13 +1957,15 @@ class MainWindow(QMainWindow):
         n = len(self.jobs)
         self.side_tabs.setTabText(1, f"Queue  {n}" if n else "Queue")
 
-    def _on_image(self, path: str, image: QImage) -> None:
+    def _on_image(self, path: str, image: QImage, own: bool = True) -> None:
+        """A new image: shown at once if this window's job made it; a phone's only joins the history."""
         thumb = image.scaled(THUMB, THUMB, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
                              Qt.TransformationMode.SmoothTransformation)
         item = self._add_item(Path(path), front=True, params=read_params(Path(path)))
         self.characters_page.history_changed()
         item.setData(QPixmap.fromImage(thumb), ThumbRole)
-        self._set_current(path)
+        if own or self.current_path is None:
+            self._set_current(path)
 
     def _on_error(self, message: str, details: str) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "Generation failed", message, parent=self)
