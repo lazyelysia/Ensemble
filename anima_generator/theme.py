@@ -95,6 +95,9 @@ ICONS = {
     "down": '<path d="M6 9l6 6 6-6"/>',
     "image": '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="M21 16l-5-5-9 9"/>',
     "user": '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    "phone": '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M11 18h2"/>',
+    "qr": '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/>'
+          '<rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3M21 14v.01M14 21h7v-4"/>',
     "edit": '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
     "more": '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/>'
             '<circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
@@ -208,6 +211,9 @@ QFrame#settingsCard { background: @CARD; border: 1px solid @CARD_BORDER; border-
 QLabel#code { background: @INPUT; border: 1px solid #222a35; border-radius: 10px; padding: 10px 12px; color: @TEXT_BODY; }
 QLabel#tag { color: @TEXT2; background: @RAISED; border: 1px solid #262e39; border-radius: 6px; padding: 2px 8px; }
 QLabel#cover { background: @CARD; border: 1px solid @RAISED_BORDER; border-radius: 12px; }
+QFrame#phoneStatus { background: #12161c; border: 1px solid @DIVIDER; border-radius: 10px; }
+QFrame#phoneStatus[state="on"] { background: rgba(52, 211, 153, 18); border-color: rgba(52, 211, 153, 46); }
+QFrame#phoneStatus[state="error"] { background: rgba(248, 113, 113, 18); border-color: rgba(248, 113, 113, 46); }
 QLabel#saved { color: #6ee7b7; background: rgba(52, 211, 153, 26); border-radius: 13px; padding: 0 10px; }
 QLabel#saved[state="error"] { color: #fca5a5; background: rgba(248, 113, 113, 26); }
 QFrame#templateHint { background: rgba(45, 212, 191, 15); border: 1px dashed rgba(45, 212, 191, 71); border-radius: 8px; }

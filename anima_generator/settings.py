@@ -101,6 +101,8 @@ class Settings:
     fast_disk: Optional[bool] = None
     comfy_dir: Optional[str] = None  # ComfyUI checkout imported by the engine
     python: Optional[str] = None     # interpreter the launchers run (ComfyUI's venv)
+    server_enabled: Optional[bool] = None  # the window serves the phone app ([SERVER], see server.py)
+    server_port: Optional[int] = None
     source: Optional[str] = None  # config file these came from, for messages
 
     def merged(self, **overrides: Any) -> "Settings":
@@ -150,6 +152,8 @@ _CONFIG_MAP = (
     ("ENGINE", ("comfy_dir",), "comfy_dir", str),
     ("ENGINE", ("python",), "python", str),
     ("ENGINE", ("fast_disk",), "fast_disk", _bool),
+    ("SERVER", ("enabled",), "server_enabled", _bool),
+    ("SERVER", ("port",), "server_port", int),
 )
 # Fields that hold a path, relative to the config file's folder.
 PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir", "lora_packs_dir", "comfy_dir")

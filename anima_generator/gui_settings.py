@@ -153,8 +153,10 @@ class SettingsPage(QWidget):
         v.addLayout(row)
         col.addWidget(card)
 
-        col.addWidget(label("Model, VAE, LoRAs, size, steps, CFG, sampler and the upscale settings are on the "
-                            "Generate page, and are saved to the same file.", 12, "muted", wrap=True))
+        self._col = col
+        self._tail = label("Model, VAE, LoRAs, size, steps, CFG, sampler and the upscale settings are on the "
+                           "Generate page, and are saved to the same file.", 12, "muted", wrap=True)
+        col.addWidget(self._tail)
         col.addStretch(1)
 
         scroll = QScrollArea()
@@ -167,6 +169,10 @@ class SettingsPage(QWidget):
         lay.addWidget(scroll)
 
     # ------------------------------------------------------------------ building
+    def add_card(self, card: QWidget) -> None:
+        """Add a section after the built-in ones (the window's Phone card)."""
+        self._col.insertWidget(self._col.indexOf(self._tail), card)
+
     @staticmethod
     def _card(title: str, hint: str):
         card = QFrame()

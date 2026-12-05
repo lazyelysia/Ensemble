@@ -123,7 +123,7 @@ def main() -> int:
     s.add_argument("--serve", action="store_true",
                    help="start the engine and serve the phone app over HTTPS on the local network until Ctrl+C; "
                         "prints a pairing code")
-    s.add_argument("--port", type=int, default=None, help="with --serve: port (default 8765)")
+    s.add_argument("--port", type=int, default=None, help="with --serve: port (default: [SERVER] port, else 8765)")
     s.add_argument("--host", default=None,
                    help="with --serve: address to listen on (default: this PC's LAN address, plus 127.0.0.1)")
     ap.add_argument("--dry-run", action="store_true",
@@ -147,7 +147,7 @@ def main() -> int:
         if a.prompt is not None or a.list or a.img2img or a.character or a.empty_trash:
             ap.error("--serve doesn't combine with generating, lists or the trash")
         from anima_generator import server
-        return server.serve(a.config, a.comfy_dir, a.port or server.DEFAULT_PORT, a.host, a.verbose, a.fast_disk)
+        return server.serve(a.config, a.comfy_dir, a.port, a.host, a.verbose, a.fast_disk)
     if (a.port is not None or a.host is not None) and not a.serve:
         ap.error("--port and --host go with --serve")
     if a.list == "trash" or a.empty_trash:

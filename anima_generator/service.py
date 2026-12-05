@@ -182,6 +182,9 @@ class JobRunner:
         # jobs_dropped, job_finished and state reach listeners in the order they happened, whichever
         # thread caused them. Listeners must be quick (they hand off to their own thread or loop).
         self._cond = threading.Condition(threading.RLock())
+        self.state = "idle"        # idle (run() not called yet), starting, ready, failed
+        self.error = ""            # why it failed to start
+        self.ready_lists: dict = {}  # the name lists, once ready (refreshed by refresh_lists)
         self._pending: Deque[Job] = collections.deque()
         self._seq: Dict[str, int] = {}     # job id -> submit order (cancel-all drops everything below a mark)
         self._next_seq = 1
@@ -258,7 +261,8 @@ class JobRunner:
         def scan() -> None:
             try:
                 self.engine.rescan()
-                self.events.emit("lists_refreshed", lists=self.lists())
+                self.ready_lists = self.lists()
+                self.events.emit("lists_refreshed", lists=self.ready_lists)
             except Exception as ex:
                 logging.exception("rescanning the model folders failed")
                 self.events.emit("error", message=f"Could not refresh the model lists: {type(ex).__name__}: {ex}",
@@ -297,13 +301,17 @@ class JobRunner:
     def run(self) -> None:
         try:
             t0 = time.perf_counter()
+            self.state = "starting"
             self.events.emit("status", text="Starting ComfyUI…")
             self.engine.start()
-            self.events.emit("ready", lists=self.lists())
+            self.ready_lists = self.lists()
+            self.state = "ready"
+            self.events.emit("ready", lists=self.ready_lists)
             self.events.emit("status", text=f"ComfyUI ready · started in {time.perf_counter() - t0:.1f} s")
         except Exception as ex:
             logging.exception("ComfyUI failed to start")
-            self.events.emit("start_failed", message=f"{type(ex).__name__}: {ex}")
+            self.state, self.error = "failed", f"{type(ex).__name__}: {ex}"
+            self.events.emit("start_failed", message=self.error)
             return
         try:
             while True:

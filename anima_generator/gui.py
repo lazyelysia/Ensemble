@@ -55,6 +55,8 @@ from . import characters, lorapacks, theme
 from .characters import Character, Outfit
 from .engine import Engine, find_comfy_dir
 from .gui_lorapacks import PackMenu
+from .gui_phone import PhoneCard, PhoneHost
+from .server import DEFAULT_PORT
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
@@ -300,7 +302,15 @@ class MainWindow(QMainWindow):
         w.warning.connect(lambda m: self.statusBar().showMessage(m, 10000))
         w.error.connect(self._on_error)
         w.job_finished.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        # the phone server, on this window's engine and library (Settings › Phone)
+        self.phone = PhoneHost(self.library, w.runner, self)
+        self.phone.changed.connect(self._update_phone_chip)
+        self.phone.paired.connect(lambda name: self.statusBar().showMessage(f"Paired a phone: {name}", 8000))
+        self.phone_card = PhoneCard(self.phone)
+        self.phone_card.changed.connect(self._phone_setting_changed)
+        self.settings_page.add_card(self.phone_card)
         w.start()
+        self._sync_phone()
         if self.config_error:
             QTimer.singleShot(0, lambda: QMessageBox.warning(
                 self, "Config file", f"{self.config_error}\n\nUsing the workflow's settings. Changes won't be "
@@ -361,6 +371,7 @@ class MainWindow(QMainWindow):
             self.characters_page.set_folder(characters.characters_dir(self.raw))
         if self.out_dir != old_out or new_chars:
             self._output_dir_changed()
+        self._sync_phone()
         self.statusBar().showMessage(f"Reloaded {self.config_file.name}: it was changed outside the app", 6000)
 
     def _form_values(self) -> Dict[str, object]:
@@ -436,6 +447,32 @@ class MainWindow(QMainWindow):
             self.packs.restore()
         if "workflow" in changes or "img2img_workflow" in changes:
             self.statusBar().showMessage("Workflow changed: new jobs use it", 5000)
+
+    # ------------------------------------------------------------------ phone server
+    def _phone_setting_changed(self, changes: Dict[str, object]) -> None:
+        self._settings_page_changed(changes)  # into the config file
+        self._sync_phone()
+
+    def _sync_phone(self) -> None:
+        """Run the phone server or not, as [SERVER] in the config says."""
+        if not hasattr(self, "phone"):
+            return
+        port = self.raw.server_port or DEFAULT_PORT
+        self.phone_card.set_values(bool(self.raw.server_enabled), port)
+        if self.raw.server_enabled:
+            if not self.phone.start(port):
+                self.statusBar().showMessage(f"Phone server: {self.phone.error}", 10000)
+        elif self.phone.running:
+            self.phone.stop()
+
+    def _update_phone_chip(self) -> None:
+        h = self.phone
+        if h.running:
+            n = len(h.connected())
+            self.phone_label.setText(f"<span style='color:{theme.ACCENT_TEXT}'>Phone</span> · "
+                                     + (f"{n} connected" if n else "waiting"))
+            self.phone_label.setToolTip(f"Phone server on {h.address}. Settings › Phone to pair or turn it off.")
+        self.phone_label.setVisible(h.running)
 
     def _connect_autosave(self) -> None:
         for w in (self.model, self.vae, self.text_encoder, self.sampler, self.scheduler, self.upscale_model):
@@ -696,6 +733,10 @@ class MainWindow(QMainWindow):
         self.dir_label.setFont(theme.font(11, mono=True))
         self.dir_label.setMaximumWidth(460)
         self.count_label = label("", 11)
+        self.phone_label = QLabel()
+        self.phone_label.setFont(theme.font(11))
+        self.phone_label.setVisible(False)
+        sb.addPermanentWidget(self.phone_label)
         sb.addPermanentWidget(self.dir_label)
         sb.addPermanentWidget(self.count_label)
         self._set_engine("Starting ComfyUI…", theme.AMBER)
@@ -2388,6 +2429,7 @@ class MainWindow(QMainWindow):
         if self.fs_view is not None:
             self.fs_view.close()
         self._set_engine("Shutting down…", theme.AMBER)
+        self.phone.stop()
         for loader in self.loaders:
             loader.requestInterruption()
         self.worker.stop()

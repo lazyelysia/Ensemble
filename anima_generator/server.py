@@ -247,9 +247,10 @@ class Hub:
         self.library = library
         self.index = index
         self.runner = runner
-        self.engine_state = "none" if runner is None else "starting"
-        self.engine_error = ""
-        self.lists: Dict[str, List[str]] = {}
+        # a runner already started (the window's) has its state; one not started yet will be
+        self.engine_state = "none" if runner is None else ("starting" if runner.state == "idle" else runner.state)
+        self.engine_error = runner.error if runner is not None else ""
+        self.lists: Dict[str, List[str]] = dict(runner.ready_lists) if runner is not None else {}
         self.busy, self.waiting = False, 0
         self.progress: Dict[str, Any] = {"value": 0, "max": 0, "status": ""}  # of the running job
         if runner is not None:
@@ -367,7 +368,8 @@ def make_thumb(path: Path, width: int, cache_key: str) -> bytes:
 class _Client:
     """One WebSocket and the messages waiting for it (used on the server's loop only)."""
 
-    def __init__(self, ws, size: int) -> None:
+    def __init__(self, ws, size: int, device: Optional[dict] = None) -> None:
+        self.device = device or {}
         self.ws = ws
         self.queue: asyncio.Queue = asyncio.Queue(maxsize=size)
 
@@ -484,7 +486,8 @@ class Broadcaster:
 
 
 # ====================================================================== the app
-def build_app(hub: Hub, devices: Devices, pairing: Pairing):
+def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[Callable[[dict], None]] = None):
+    """The aiohttp app. ``on_paired`` hears about each newly paired device ({id, name}), on the server's thread."""
     from aiohttp import web
 
     open_paths = {"/api/v1/info", "/api/v1/pair"}
@@ -546,6 +549,11 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
             return error(403, "wrong or expired pairing code")
         did, token = devices.add(name.strip())
         logging.info("paired a device: %s (%s)", name.strip(), did)
+        if on_paired is not None:
+            try:
+                on_paired({"id": did, "name": name.strip()})
+            except Exception:
+                logging.exception("on_paired failed")
         return web.json_response({"token": token, "device_id": did, "api": API_VERSION})
 
     # ------------------------------------------------------------------ config and models
@@ -906,7 +914,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing):
     async def events(request):
         ws = web.WebSocketResponse(heartbeat=30)
         await ws.prepare(request)
-        client = _Client(ws, Broadcaster.QUEUE)
+        client = _Client(ws, Broadcaster.QUEUE, request["device"])
         broadcaster.clients.add(client)  # before hello, so nothing raised meanwhile is missed
         await ws.send_json(broadcaster.hello())
 
@@ -1012,8 +1020,11 @@ class Server:
     """The aiohttp app on its own thread and event loop, listening with TLS on ``hosts``."""
 
     def __init__(self, hub: Hub, hosts: List[str], port: int = DEFAULT_PORT, state_dir: Path = STATE_DIR,
-                 on_new_code: Optional[Callable[[str], None]] = None) -> None:
+                 on_new_code: Optional[Callable[[str], None]] = None,
+                 on_paired: Optional[Callable[[dict], None]] = None) -> None:
         self.hub = hub
+        self.on_paired = on_paired
+        self.app = None
         self.hosts = hosts
         self.port = port
         self.cert, self.key, self.fingerprint = ensure_certificate(state_dir)
@@ -1042,7 +1053,8 @@ class Server:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(self.cert, self.key)
-            self._runner = web.AppRunner(build_app(self.hub, self.devices, self.pairing), access_log=None)
+            self.app = build_app(self.hub, self.devices, self.pairing, self.on_paired)
+            self._runner = web.AppRunner(self.app, access_log=None)
             self._loop.run_until_complete(self._runner.setup())
             for host in self.hosts:
                 site = web.TCPSite(self._runner, host, self.port, ssl_context=ctx)
@@ -1057,6 +1069,21 @@ class Server:
         finally:
             self._loop.run_until_complete(self._runner.cleanup())
             self._loop.close()
+
+    def link(self, host: str) -> str:
+        """The pairing link (what the QR code holds) for the current code."""
+        return pairing_link(host, self.port, self.pairing.current(), self.fingerprint)
+
+    def connected(self) -> List[str]:
+        """Names of the devices connected to the event socket now (one per open socket)."""
+        if self.app is None:
+            return []
+        return [c.device.get("name", "?") for c in list(self.app["broadcaster"].clients)]
+
+    def connected_ids(self) -> set:
+        if self.app is None:
+            return set()
+        return {c.device.get("id") for c in list(self.app["broadcaster"].clients)}
 
     def stop(self) -> None:
         if self._loop is not None and self._loop.is_running():
@@ -1102,7 +1129,7 @@ class ConfigSettings:
             return self._settings
 
 
-def serve(config: Optional[str], comfy_dir: Optional[str], port: int = DEFAULT_PORT, host: Optional[str] = None,
+def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] = None, host: Optional[str] = None,
           verbose: bool = False, fast_disk: bool = False, state_dir: Path = STATE_DIR) -> int:
     """``./run.sh --serve``: start the engine and the phone server, show the pairing code, and run
     until Ctrl+C. The output folder, characters and trash are rescanned every 5 s, so images made
@@ -1121,6 +1148,7 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: int = DEFAULT_P
     engine_thread = threading.Thread(target=runner.run, name="engine", daemon=True)
     engine_thread.start()
 
+    port = port or settings().server_port or DEFAULT_PORT
     lan = host or lan_address()
     hosts = [lan] if lan in ("0.0.0.0", "127.0.0.1") else [lan, "127.0.0.1"]  # loopback too: adb reverse
     shown: Dict[str, Any] = {}

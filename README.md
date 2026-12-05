@@ -281,16 +281,25 @@ edits: config changes, characters (with outfits and covers), LoRA packs, deletin
 through the same code as the desktop app's, which shows them at once. A character edit made from an out-of-date copy
 is refused with the current version, so nothing is silently overwritten.
 
+- **In the desktop app:** Settings › Phone › Allow phone connections. The app then serves the phone with its own
+  engine, so phone jobs share its queue and phone edits show up at once. Pair a phone… shows the pairing QR code;
+  paired phones are listed there with Unpair. The status bar shows "Phone · N connected" while it's on.
+- **Without the window:**
+
 ```sh
 ./run.sh --serve                   # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765
 ./run.sh --serve --port 9000 --host 0.0.0.0
 ```
 
+Both use `[SERVER] enabled` / `port` in the config file (`--serve` ignores `enabled`). Only one of them can run
+at a time on a GPU with little VRAM, since each loads the models.
+
 - **HTTPS only**, with a self-signed certificate made on first run; the app pins its fingerprint, which the
   pairing code carries.
-- **Pairing:** `--serve` prints a one-time pairing code and a link (and a QR code if `segno` is installed:
-  `<your [ENGINE] python> -m pip install --target deps segno`). A code works once, for 10 minutes; press Enter for a
-  new one. Each paired device gets its own token; only a hash of it is stored.
+- **Pairing:** a one-time code, shown as a QR code and as text (the QR code needs `segno`:
+  `<your [ENGINE] python> -m pip install --target deps segno`; without it `--serve` prints the link and code only).
+  A code works once, for 10 minutes (New code in the dialog, Enter with `--serve`). Each paired device gets its
+  own token; only a hash of it is stored.
 - The certificate, key and paired devices live in `~/.config/anima-generator/server/`, never in the project.
   Delete `devices.json` there to unpair everything.
 - The API is described at the top of `anima_generator/server.py` (`/api/v1/...`).
