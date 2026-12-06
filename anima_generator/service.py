@@ -91,6 +91,72 @@ class Events:
                 logging.exception("listener for %s failed", type_)
 
 
+def strip_template(prompt: str, template: Optional[str]) -> Tuple[str, bool]:
+    """Undo ``apply_template``: (prompt without the template, whether it was there)."""
+    t = (template or "").strip()
+    if t and prompt.endswith(t):
+        return prompt[:-len(t)].rstrip().rstrip(",").rstrip(), True
+    return prompt, False
+
+
+def base_pass_values(img) -> dict:
+    """Size, steps and CFG of a txt2img image, from its A1111 text. Empty for img2img
+    results (they carry ``Denoising strength``), whose values describe the refine pass."""
+    text = (getattr(img, "info", {}) or {}).get("parameters")
+    if not isinstance(text, str) or "Denoising strength:" in text:
+        return {}
+    line = text.strip().split("\n")[-1]
+    out: dict = {}
+    if m := re.search(r"(?:^|, )Size: (\d+)x(\d+)", line):
+        out["size"] = (int(m.group(1)), int(m.group(2)))
+    if m := re.search(r"(?:^|, )Steps: (\d+)", line):
+        out["steps"] = int(m.group(1))
+    if m := re.search(r"(?:^|, )CFG scale: ([\d.]+)", line):
+        out["cfg"] = float(m.group(1))
+    return out
+
+
+def loaded_settings(src, raw: Settings, get_character: Callable[[str], Optional[Character]],
+                    models: Optional[List[str]]) -> Optional[dict]:
+    """What "Load settings" puts into the Generate form from ``src`` (a ``pipeline.Source``), or
+    None when the image has no generation info: the scene prompt and negative with the template
+    and the character's own parts taken out, whether the template was used, the character and
+    outfit, seed, the model (matched against ``models``, the installed ones; None skips the
+    check), the LoRA chain without the character's LoRAs, and for txt2img images size / steps /
+    CFG. ``outfit_missing`` / ``model_missing`` name what the image used that's gone now."""
+    if src.positive is None:
+        return None
+    from .pipeline import find_installed
+    tmpl = raw.pos_template
+    prompt, templated = strip_template(src.positive, tmpl)
+    loras = src.loras
+    char = get_character(src.character) if src.character else None
+    outfit = char.outfit(src.outfit) if char and src.outfit else None
+    if char is not None:
+        prompt, loras = characters.strip_character(prompt, loras, char, outfit)
+    neg = src.negative or ""
+    if char is not None:
+        neg = characters.strip_negative(neg, char, outfit)
+    out = {"prompt": prompt,
+           "negative": "" if templated and neg == (raw.neg_template or "").strip() else neg,
+           "use_template": templated or not tmpl,
+           "character": char.id if char else None,
+           "outfit": outfit.id if outfit else None,
+           "outfit_missing": src.outfit if char is not None and src.outfit and outfit is None else None,
+           "seed": src.seed, "model": None, "model_missing": None,
+           "loras": [list(l) for l in loras] if loras is not None else None}
+    if src.model:
+        found = src.model[1] if models is None else find_installed(src.model[1], models)
+        out["model" if found else "model_missing"] = found or src.model[1]
+    extra = base_pass_values(src.image)
+    if extra.get("size"):
+        out["width"], out["height"] = extra["size"]
+    for k in ("steps", "cfg"):
+        if extra.get(k) is not None:
+            out[k] = extra[k]
+    return out
+
+
 def read_params(path: Path) -> Tuple[str, str, str]:
     """The image's A1111 ``parameters`` text, character id and outfit id ("" if none). PIL
     reads only the header here."""

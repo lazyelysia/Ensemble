@@ -32,6 +32,7 @@ and answers 412 with the current version when it changed meanwhile.
     GET  /api/v1/images?offset=&limit=    full listing, newest first, + "cursor" (keep the first page's)
     GET  /api/v1/images?since=<cursor>    changes since (410 when the cursor has expired: list again)
     GET  /api/v1/images/{id}/thumb?w=     JPEG, short side w (64-1024, default 256)
+    GET  /api/v1/images/{id}/settings     what "Load settings" puts into the form (422: no generation info)
     GET  /api/v1/images/{id}              the original file, metadata intact
     GET  /api/v1/trash                    [trash entry]; GET trash/{name}/thumb?w=
     POST /api/v1/jobs                     a job request (service.job_from_request) -> {"id", "job"}
@@ -74,7 +75,7 @@ from .characters import Character
 from .lorapacks import Pack
 from .service import (CACHE_DIR, CONFIG_FIELDS, IMAGE_SUFFIXES, Conflict, CursorExpired, GenerateJob, ImageIndex,
                       JobRunner, Library, RefineJob, RequestError, character_from_json, character_rev, config_changes,
-                      describe_job, job_from_request, pack_from_json)
+                      describe_job, job_from_request, loaded_settings, pack_from_json)
 from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
 
 API_VERSION = 1
@@ -679,6 +680,32 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
         p = image_or_404(request.match_info["id"])
         return web.FileResponse(p, headers={"Cache-Control": "private, no-cache"})
 
+    async def image_settings(request):
+        """What the desktop's "Load settings" would put into the form from this image."""
+        p = image_or_404(request.match_info["id"])
+
+        def read():
+            from .pipeline import load_source
+            src = load_source(p)
+            folder = hub.library.characters_dir()
+
+            def get(cid):
+                if characters.output_dir(folder, cid) is None:
+                    return None
+                try:
+                    return characters.load(folder / cid / characters.FILE)
+                except (OSError, ValueError):
+                    return None
+            models = hub.lists.get("models") if hub.engine_state == "ready" else None
+            return loaded_settings(src, hub.library.settings(), get, models)
+        try:
+            got = await blocking(read)
+        except OSError as e:
+            return error(500, f"can't read the image: {e}")
+        if got is None:
+            return error(422, "the image has no generation info")
+        return web.json_response(got)
+
     # ------------------------------------------------------------------ trash
     def trash_entries():
         out = []
@@ -975,6 +1002,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
     app.router.add_get(f"{v}/packs", list_packs)
     app.router.add_get(f"{v}/images", list_images)
     app.router.add_get(f"{v}/images/{{id:.+}}/thumb", image_thumb)  # before the catch-all below
+    app.router.add_get(f"{v}/images/{{id:.+}}/settings", image_settings)
     app.router.add_get(f"{v}/images/{{id:.+}}", image_file)
     app.router.add_get(f"{v}/trash", list_trash)
     app.router.add_get(f"{v}/trash/{{name}}/thumb", trash_thumb)

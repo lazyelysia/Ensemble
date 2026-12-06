@@ -68,7 +68,7 @@ from .widgets import (ZOOM_PRESETS, BadgeRole, Card, CharacterRole, OutfitRole, 
                       ThumbDelegate, ThumbGrid, ThumbRole, button, display_name, field, icon_button, is_refined,
                       item_badges, label, no_buttons, parse_parameters, section_label, set_tone, synced_slider, vline, zoom_text)
 from .service import (FORM_FIELDS, IMAGE_SUFFIXES, MAX_SEED, GenerateJob, JobRunner, Library, RefineJob,
-                      describe_job, read_params)
+                      describe_job, loaded_settings, read_params, strip_template)
 from .trash import Trash
 
 APP_NAME = "anima-generator"
@@ -1654,7 +1654,7 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "New character", str(e))
             return
-        prompt, _ = _strip_template(src.positive or "", self.raw.pos_template)
+        prompt, _ = strip_template(src.positive or "", self.raw.pos_template)
         neg = src.negative or ""
         if neg.strip() == (self.raw.neg_template or "").strip():
             neg = ""
@@ -1706,48 +1706,38 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "Load settings", str(e))
             return
-        if src.positive is None:
+        models = [self.model.itemData(i) for i in range(self.model.count())]
+        got = loaded_settings(src, self.raw, self.characters_page.get, models)
+        if got is None:
             self.statusBar().showMessage(f"{Path(path).name} has no generation info", 5000)
             return
-        tmpl = self.raw.pos_template
-        prompt, templated = _strip_template(src.positive, tmpl)
-        loras = src.loras
-        char = self.characters_page.get(src.character)
-        outfit = char.outfit(src.outfit) if char else None
-        if char is not None:
-            prompt, loras = characters.strip_character(prompt, loras, char, outfit)
+        char = self.characters_page.get(got["character"]) if got["character"] else None
         self._set_character(char.id if char else None, quiet=True)
         if char is not None and char.outfits:
-            self._set_outfit(outfit.id if outfit else None)
-            if src.outfit and outfit is None:
-                self.statusBar().showMessage(f"{char.name} no longer has the outfit {src.outfit!r}", 8000)
-        self.prompt.setPlainText(prompt)
-        neg = src.negative or ""
-        if char is not None:
-            neg = characters.strip_negative(neg, char, outfit)
-        self.negative.setPlainText("" if templated and neg == (self.raw.neg_template or "").strip() else neg)
-        self.use_template.setChecked(templated or not tmpl)
-        if src.seed is not None:
+            self._set_outfit(got["outfit"])
+            if got["outfit_missing"]:
+                self.statusBar().showMessage(f"{char.name} no longer has the outfit {got['outfit_missing']!r}", 8000)
+        self.prompt.setPlainText(got["prompt"])
+        self.negative.setPlainText(got["negative"])
+        self.use_template.setChecked(got["use_template"])
+        if got["seed"] is not None:
             self.random_seed.setChecked(False)
-            self.seed.setText(str(src.seed))
+            self.seed.setText(str(got["seed"]))
         self._loading = True  # one config write for all of it
         try:
-            if src.model:
-                found = find_installed(src.model[1], [self.model.itemData(i) for i in range(self.model.count())])
-                if found:
-                    self.model.setCurrentIndex(self.model.findData(found))
-                else:
-                    self.statusBar().showMessage(f"Model {src.model[1]!r} is not installed", 8000)
-            if loras is not None:
-                self.loras.set_chain(loras)
+            if got["model"]:
+                self.model.setCurrentIndex(self.model.findData(got["model"]))
+            elif got["model_missing"]:
+                self.statusBar().showMessage(f"Model {got['model_missing']!r} is not installed", 8000)
+            if got["loras"] is not None:
+                self.loras.set_chain([tuple(l) for l in got["loras"]])
                 self.packs.refresh()
-            extra = _base_pass_values(src.image)
-            if extra.get("size"):
-                self._set_size(*extra["size"])
-            if extra.get("steps"):
-                self.steps.setValue(extra["steps"])
-            if extra.get("cfg") is not None:
-                self.cfg_spin.setValue(extra["cfg"])
+            if got.get("width"):
+                self._set_size(got["width"], got["height"])
+            if got.get("steps"):
+                self.steps.setValue(got["steps"])
+            if got.get("cfg") is not None:
+                self.cfg_spin.setValue(got["cfg"])
         finally:
             self._loading = False
         self._form_changed()
@@ -2456,31 +2446,6 @@ def _rounded(pm: QPixmap, w: int, h: int, radius: float) -> QPixmap:
     p.setClipPath(path)
     draw_cover(p, QRectF(0, 0, w, h), pm)
     p.end()
-    return out
-
-
-def _strip_template(prompt: str, template: Optional[str]) -> tuple:
-    """Undo ``apply_template``: (prompt without the template, whether it was there)."""
-    t = (template or "").strip()
-    if t and prompt.endswith(t):
-        return prompt[:-len(t)].rstrip().rstrip(",").rstrip(), True
-    return prompt, False
-
-
-def _base_pass_values(img) -> dict:
-    """Size, steps and CFG of a txt2img image, from its A1111 text. Empty for img2img
-    results (they carry ``Denoising strength``), whose values describe the refine pass."""
-    text = (getattr(img, "info", {}) or {}).get("parameters")
-    if not isinstance(text, str) or "Denoising strength:" in text:
-        return {}
-    line = text.strip().split("\n")[-1]
-    out: dict = {}
-    if m := re.search(r"(?:^|, )Size: (\d+)x(\d+)", line):
-        out["size"] = (int(m.group(1)), int(m.group(2)))
-    if m := re.search(r"(?:^|, )Steps: (\d+)", line):
-        out["steps"] = int(m.group(1))
-    if m := re.search(r"(?:^|, )CFG scale: ([\d.]+)", line):
-        out["cfg"] = float(m.group(1))
     return out
 
 
