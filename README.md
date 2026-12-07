@@ -11,7 +11,7 @@ comfy_dir = ~/ComfyUI
 python = ~/ComfyUI/venv/bin/python
 ```
 
-`--comfy-dir` / `ANIMA_COMFY_DIR` and `ANIMA_PYTHON` override them. `run.sh` and `run-gui.sh` start
+`--comfy-dir` / `ANIMA_COMFY_DIR` and `ANIMA_PYTHON` override them. `run.sh`, `run-gui.sh` and `run-headless.sh` start
 `launch.py` with the system `python3`, which picks the interpreter and runs the app with it.
 
 ## Usage
@@ -284,12 +284,15 @@ is refused with the current version, so nothing is silently overwritten.
 - **In the desktop app:** Settings › Phone › Allow phone connections. The app then serves the phone with its own
   engine, so phone jobs share its queue and phone edits show up at once. Pair a phone… shows the pairing QR code;
   paired phones are listed there with Unpair. The status bar shows "Phone · N connected" while it's on.
-- **Without the window:**
+- **Without the window (headless):**
 
 ```sh
-./run.sh --serve                   # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765
-./run.sh --serve --port 9000 --host 0.0.0.0
+./run-headless.sh                  # starts the engine, listens on this PC's LAN address + 127.0.0.1, port 8765
+./run-headless.sh --port 9000 --host 0.0.0.0
 ```
+
+  `./run-headless.sh` is `./run.sh --serve`. It runs until Ctrl+C or SIGTERM (e.g. `kill`, or a systemd user
+  service), then stops the server and the engine cleanly.
 
 Both use `[SERVER] enabled` / `port` in the config file (`--serve` ignores `enabled`). Only one of them can run
 at a time on a GPU with little VRAM, since each loads the models.

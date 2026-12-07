@@ -9,7 +9,7 @@
     ./generate.py "rooftop at dawn" -C nyx --outfit casual   # ... wearing one of its outfits
     ./generate.py --list trash                    # the GUI's Recently deleted images and their size
     ./generate.py --empty-trash --older-than 30   # delete images trashed over 30 days ago for good
-    ./generate.py --serve                         # run headless for the phone app (LAN, HTTPS, paired devices)
+    ./generate.py --serve                         # run headless for the phone app (LAN, HTTPS, paired devices; ./run-headless.sh)
 
 Settings come from the workflow JSON, then the config file (config.ini, see
 anima_generator/settings.py), then these flags. Model, LoRA and VAE names may be

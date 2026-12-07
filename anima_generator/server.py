@@ -63,6 +63,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import sys
 import threading
@@ -1243,8 +1244,8 @@ class ConfigSettings:
 
 def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] = None, host: Optional[str] = None,
           verbose: bool = False, fast_disk: bool = False, state_dir: Path = STATE_DIR) -> int:
-    """``./run.sh --serve``: start the engine and the phone server, show the pairing code, and run
-    until Ctrl+C. The output folder, characters and trash are rescanned every 5 s, so images made
+    """``./run-headless.sh`` (``./run.sh --serve``): start the engine and the phone server, show the
+    pairing code, and run until Ctrl+C or SIGTERM. The output folder, characters and trash are rescanned every 5 s, so images made
     by the CLI or the GUI meanwhile show up."""
     from .engine import Engine, find_comfy_dir
     from .service import default_out_dir
@@ -1308,6 +1309,9 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
             for _line in sys.stdin:
                 server.pairing.new_code()
         threading.Thread(target=read_enter, name="stdin", daemon=True).start()
+    def on_term(_sig, _frame) -> None:  # kill / systemd stop: shut down like Ctrl+C
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, on_term)
     try:
         while engine_thread.is_alive():  # ends if the engine fails to start
             engine_thread.join(5)
