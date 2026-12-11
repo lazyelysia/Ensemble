@@ -330,13 +330,16 @@ class Engine:
             self._server.last_prompt_id = prompt_id
             try:
                 # client_id makes the executor emit executing/executed events.
-                self._executor.execute(wf, prompt_id, {"client_id": "local"}, outputs)
+                run = self._executor.execute(wf, prompt_id, {"client_id": "local"}, outputs)
             finally:
                 self._server.callback = None
                 self._inputs.clear()
 
-            messages = list(self._executor.status_messages)
-            if not self._executor.success:
+            # Newer ComfyUI returns a PromptRun carrying the result; older versions
+            # returned None and kept it on the executor.
+            result = run if run is not None else self._executor
+            messages = list(result.status_messages)
+            if not result.success:
                 raise WorkflowError(_format_execution_error(messages))
             tensors = [t for nid in outputs for t in self._captured.get(str(nid), [])]
             self._captured.clear()
