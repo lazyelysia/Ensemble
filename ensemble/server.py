@@ -78,6 +78,7 @@ from .service import (CACHE_DIR, CONFIG_FIELDS, IMAGE_SUFFIXES, Conflict, Cursor
                       JobRunner, Library, RefineJob, RequestError, character_from_json, character_rev, config_changes,
                       describe_job, job_from_request, loaded_settings, pack_from_json)
 from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
+from .trash import IMAGE
 
 API_VERSION = 1
 DEFAULT_PORT = 8765
@@ -710,7 +711,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
     # ------------------------------------------------------------------ trash
     def trash_entries():
         out = []
-        for e in hub.library.trash.entries():
+        for e in hub.library.trash.entries(IMAGE):  # images only: chats come with phone chat
             original = hub.index.image_id(e.original) if e.original else None
             out.append({"name": e.path.name, "original": original, "deleted": e.deleted, "size": e.size})
         return out
@@ -893,7 +894,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
         if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
             return error(400, "names must be a list of trash names")
         wanted = set(names)
-        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name in wanted]
+        entries = [e for e in await blocking(hub.library.trash.entries, IMAGE) if e.path.name in wanted]
         if not entries:
             return error(404, "none of those are in the trash")
         back = await write(hub.library.restore, entries, source=source(request))
@@ -902,7 +903,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
 
     async def delete_trashed(request):
         name = request.match_info["name"]
-        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name == name]
+        entries = [e for e in await blocking(hub.library.trash.entries, IMAGE) if e.path.name == name]
         if not entries:
             return error(404, f"no trashed image {name!r}")
         gone = await write(hub.library.delete_forever, entries, source=source(request))
@@ -916,7 +917,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
             return error(400, "older_than_days must be a number")
         if older is not None and (older < 0 or older != older):
             return error(400, "older_than_days must be 0 or more")
-        gone = await write(hub.library.empty_trash, older, source=source(request))
+        gone = await write(hub.library.empty_trash, older, source=source(request), kind=IMAGE)
         return web.json_response({"deleted": [e.path.name for e in gone], "freed": sum(e.size for e in gone)})
 
     # ------------------------------------------------------------------ jobs

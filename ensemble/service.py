@@ -578,9 +578,11 @@ class Library:
             self.events.emit("trash_deleted", entries=gone, source=source)
         return gone
 
-    def empty_trash(self, older_than: Optional[float] = None, source: str = "desktop") -> List[Entry]:
+    def empty_trash(self, older_than: Optional[float] = None, source: str = "desktop",
+                    kind: Optional[str] = None) -> List[Entry]:
+        """Delete everything (only ``kind``: trash.IMAGE or trash.CHAT) for good."""
         with self._lock:
-            gone = self.trash.empty(older_than)
+            gone = self.trash.empty(older_than, kind)
         if gone:
             self.events.emit("trash_deleted", entries=gone, source=source)
         return gone

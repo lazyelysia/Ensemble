@@ -18,7 +18,7 @@ from PySide6.QtGui import QDesktopServices, QFont, QImage, QPixmap, QStandardIte
 from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QMenu, QMessageBox, QVBoxLayout, QWidget)
 
 from . import theme
-from .trash import Entry, ago, human_size
+from .trash import IMAGE, Entry, ago, human_size
 from .widgets import ElidedLabel, PathRole, SeedRole, ThumbDelegate, ThumbGrid, ThumbRole, button, label, set_tone
 
 EntryRole = Qt.ItemDataRole.UserRole + 10  # trash.Entry
@@ -103,7 +103,7 @@ class TrashPage(QWidget):
     def reload(self) -> None:
         self.model.clear()
         self.items.clear()
-        entries = self.trash.entries()
+        entries = self.trash.entries(IMAGE)  # chats get their own chip in chat step 7
         for e in entries:
             self.model.appendRow(self._item(e))
         self._load_thumbs([e.path for e in entries])
@@ -190,7 +190,7 @@ class TrashPage(QWidget):
     def empty(self) -> None:
         entries = self._entries()
         if entries and self._confirm(entries, everything=True):
-            self._deleted(self.library.empty_trash())
+            self._deleted(self.library.empty_trash(kind=IMAGE))
 
     def _on_event(self, ev: dict) -> None:
         """Restores and deletes, made here or by a phone (images moved in come through ``add``)."""

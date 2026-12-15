@@ -48,6 +48,7 @@ from urllib.parse import urlsplit
 
 from .characters import FILE as CHARACTER_FILE, toml_str
 from .settings import Settings
+from .trash import Entry as TrashEntry, Trash
 
 CHAT_DIR = "chat"
 SETTINGS_FILE = "settings.toml"
@@ -712,6 +713,18 @@ class ChatStore:
             out.append(ChatInfo(chat.id, chat.title, chat.created, chat.updated, len(chat.messages),
                                 " ".join(last.split())[:120]))
         return sorted(out, key=lambda c: (c.updated, c.id), reverse=True)
+
+    def trash_chat(self, cid: str, chat_id: str, trash: Trash) -> TrashEntry:
+        """Move the chat's whole folder into ``trash`` (restore it with ``Trash.restore``). A chat
+        whose ``chat.json`` is unreadable is still trashed, with no title."""
+        with self._lock:
+            d = self.chat_dir(cid, chat_id)
+            try:
+                chat = self.load(cid, chat_id)
+                title, n = chat.title, len(chat.messages)
+            except (OSError, ValueError):
+                title, n = "", 0
+            return trash.move_chat_in(d, cid, title, n)
 
     # -------------------------------------------------------------- memory
     def memory(self, cid: str, chat_id: str) -> Memory:
