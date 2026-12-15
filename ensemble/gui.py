@@ -315,7 +315,7 @@ class MainWindow(QMainWindow):
         self.pictures = ScenePictures(self.chats, w.runner, self.library)
         self.chat_page.set_pictures(self.pictures)
         # the phone server, on this window's engine and library (Settings › Phone)
-        self.phone = PhoneHost(self.library, w.runner, self, self.chats)
+        self.phone = PhoneHost(self.library, w.runner, self, self.chats, self.pictures)
         self.phone.changed.connect(self._update_phone_chip)
         self.phone.paired.connect(lambda name: self.statusBar().showMessage(f"Paired a phone: {name}", 8000))
         self.phone_card = PhoneCard(self.phone)

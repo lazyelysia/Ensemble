@@ -27,6 +27,11 @@ POST   ``.../chats/{chat}/reply``                  ``{kind: reply | continue | r
 POST   ``.../chats/{chat}/summarise``              "Summarise now" (202)
 DELETE ``.../chats/{chat}/requests``               stop the reply, drop what's queued for the chat
 GET    ``.../chats/{chat}/images/{file}``          an attached image (``?w=``: a JPEG thumbnail)
+PUT    ``.../chats/{chat}/outfit``                 ``{outfit: id | "none" | ""}``: what the character
+                                                   wears in this chat ("": its default); the chat
+POST   ``.../chats/{chat}/picture``                picture the scene at the last reply (202
+                                                   ``{request_id}``; 503 without an image engine)
+DELETE ``.../chats/{chat}/picture``                stop this chat's picture
 GET    ``.../chats/{chat}/memory``                 pinned, remembered, auto_memory, tokens, budget,
                                                    history (newest first)
 PUT    ``.../chats/{chat}/memory``                 ``{pinned, remembered}``
@@ -45,7 +50,13 @@ text: tokens joined over about a tenth of a second, so a long reply doesn't floo
 chat_error (request, message, hint) · chat_done (request, outcome, text, message: the reply) ·
 chat_notice (cid, chat_id, notice) · chat_changed (cid, chat_id, rev) · memory_changed (cid,
 chat_id) · chat_created (cid, chat_id) · chat_trashed (cid, chat_id) · chat_restored (chats: [{cid,
-chat_id}]) · chat_settings_saved (cid, rev). Hello carries ``chat``: busy, waiting, requests.
+chat_id}]) · chat_settings_saved (cid, rev) · picture_queued / picture_started (cid, chat_id,
+request_id) · picture_done (cid, chat_id, request_id, outcome, message, stage, attached). Hello
+carries ``chat``: busy, waiting, requests.
+
+A chat (GET) also has ``outfit`` (as stored), ``worn`` (the outfit id it resolves to, or null),
+``outfits`` ([{id, name, usual}]: the character's) and ``pictures`` ([{request_id, stage}]: on
+their way; stage scene, queued or drawing).
 """
 
 from __future__ import annotations
@@ -65,7 +76,7 @@ from . import chat_memory as CM
 from .chat import (Chat, ChatInfo, ChatNotFound, ChatSettings, Memory, Message, OllamaClient, OllamaError,
                    fetch_models, format_settings, settings_from_dict, valid_id)
 from .chat_service import CONDENSE, MEMORY, REBUILD, REGENERATE, REPLY, CONTINUE, SUMMARISE, ChatBusy, ChatRequest
-from .chat_session import CHARS_PER_TOKEN, Usage
+from .chat_session import CHARS_PER_TOKEN, Usage, worn_outfit
 
 TOKEN_FLUSH = 0.1             # seconds of tokens sent as one chat_token message
 MAX_UPLOAD = 12 << 20         # bytes of one attached image, decoded
@@ -225,6 +236,12 @@ class ChatEvents:
             return {"type": t, "chats": [{"cid": cid, "chat_id": chat_id} for _e, cid, chat_id in ev["restored"]]}
         if t == "chat_settings_saved":
             return {"type": t, "cid": ev["cid"], "rev": settings_rev(ev["settings"])}
+        if t in ("picture_queued", "picture_started"):
+            return {"type": t, "cid": ev["cid"], "chat_id": ev["chat_id"], "request_id": ev["request_id"]}
+        if t == "picture_done":
+            return {"type": t, "cid": ev["cid"], "chat_id": ev["chat_id"], "request_id": ev["request_id"],
+                    "outcome": ev["outcome"], "message": ev["message"], "stage": ev["stage"],
+                    "attached": ev["attached"]}
         return None
 
 
@@ -284,6 +301,17 @@ def add_routes(app, hub, h) -> None:
         return {"char": name_of(cid) or s.name or cid, "user": persona or s.resolved_user(cfg),
                 "persona": persona}
 
+    def outfit_json(cid: str, outfit: str) -> dict:
+        try:
+            p = Path(chats().characters_dir()) / cid / characters.FILE
+            char = characters.load(p) if p.is_file() else None
+        except (OSError, ValueError):
+            char = None
+        worn = worn_outfit(char, outfit)
+        return {"outfit": outfit, "worn": worn.id if worn else None,
+                "outfits": [{"id": o.id, "name": o.name, "usual": o.id == char.default_outfit}
+                            for o in (char.outfits if char else [])]}
+
     def chat_body(cid: str, chat_id: str) -> dict:
         c = chats()
         chat: Chat = c.load(cid, chat_id)
@@ -294,6 +322,9 @@ def add_routes(app, hub, h) -> None:
                 "messages": [message_json(m, image_id) for m in chat.messages],
                 "summaries": [summary_json(x) for x in chat.summaries],
                 "memory_through": chat.memory_through,
+                **outfit_json(cid, chat.outfit),
+                "pictures": [{"request_id": p.request_id, "stage": p.stage}
+                             for p in (hub.pictures.pending(cid, chat_id) if hub.pictures is not None else [])],
                 "usage": usage_json(c.usage(cid, chat_id)),
                 "requests": [request_json(r, running) for r, running in c.requests() if r.key == (cid, chat_id)]}
         return body
@@ -521,6 +552,44 @@ def add_routes(app, hub, h) -> None:
         req = await call(fn, cid, chat_id, source=h.source(request))
         return web.json_response({"request": request_json(req)}, status=202)
 
+    async def put_outfit(request):
+        c = chats()
+        cid, chat_id = ids(request)
+        data = await h.body_json(request)
+        outfit = data.get("outfit") if isinstance(data, dict) else None
+        if outfit is None:
+            outfit = ""
+        if not isinstance(outfit, str) or (outfit not in ("", characters.NO_OUTFIT) and not valid_id(outfit)):
+            return h.error(400, 'outfit must be an outfit id, "none" or ""')
+        stale = await check_rev(request, cid, chat_id)
+        if stale is not None:
+            return stale
+        await call(c.set_outfit, cid, chat_id, outfit, source=h.source(request))
+        return chat_response(await call(chat_body, cid, chat_id))
+
+    def pictures():
+        if hub.pictures is None:
+            raise web.HTTPServiceUnavailable(reason="this server has no image engine for pictures")
+        return hub.pictures
+
+    async def post_picture(request):
+        p = pictures()
+        cid, chat_id = ids(request)
+        await call(chats().load, cid, chat_id)   # 404 for a chat that isn't there
+        try:
+            req = await h.blocking(lambda: p.request(cid, chat_id, source=h.source(request)))
+        except ChatBusy as e:
+            return h.error(409, str(e))
+        except ValueError as e:
+            return h.error(503, str(e))
+        return web.json_response({"request_id": req.id}, status=202)
+
+    async def cancel_picture(request):
+        p = pictures()
+        cid, chat_id = ids(request)
+        await h.blocking(lambda: p.cancel(cid, chat_id))
+        return web.json_response({"cancelled": True})
+
     async def post_summarise(request):
         c = chats()
         cid, chat_id = ids(request)
@@ -614,6 +683,9 @@ def add_routes(app, hub, h) -> None:
     r.add_post(f"{one}/summarise", post_summarise)
     r.add_delete(f"{one}/requests", cancel)
     r.add_get(f"{one}/images/{{file}}", chat_image)
+    r.add_put(f"{one}/outfit", put_outfit)
+    r.add_post(f"{one}/picture", post_picture)
+    r.add_delete(f"{one}/picture", cancel_picture)
     r.add_get(f"{one}/memory", get_memory)
     r.add_put(f"{one}/memory", put_memory)
     r.add_post(f"{one}/memory/update", update_memory)

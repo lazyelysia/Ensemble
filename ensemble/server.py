@@ -249,11 +249,12 @@ class Hub:
     events report them."""
 
     def __init__(self, library: Library, index: ImageIndex, runner: Optional[JobRunner] = None,
-                 chats: Any = None) -> None:
+                 chats: Any = None, pictures: Any = None) -> None:
         self.library = library
         self.index = index
         self.runner = runner
         self.chats = chats
+        self.pictures = pictures      # chat_pictures.ScenePictures: pictures of a chat's scene
         # a runner already started (the window's) has its state; one not started yet will be
         self.engine_state = "none" if runner is None else ("starting" if runner.state == "idle" else runner.state)
         self.engine_error = runner.error if runner is not None else ""
@@ -1284,7 +1285,9 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
                               fast_disk=fast_disk or bool(settings().fast_disk)))
     from .chat_service import Chats
     chats = Chats.for_library(library)
-    hub = Hub(library, index, runner, chats)
+    from .chat_pictures import ScenePictures
+    pictures = ScenePictures(chats, runner, library)
+    hub = Hub(library, index, runner, chats, pictures)
     runner.events.subscribe(lambda ev: ev["type"] == "status" and logging.info("%s", ev["text"]))
     engine_thread = threading.Thread(target=runner.run, name="engine", daemon=True)
     engine_thread.start()
@@ -1351,6 +1354,7 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
         print()
     logging.info("shutting down")
     server.stop()
+    pictures.stop()
     chats.stop(timeout=5.0)
     runner.stop()
     engine_thread.join(60)

@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from PySide6.QtCore import QBuffer, QByteArray, QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QObject, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont, QFontMetrics, QGuiApplication, QImage,
                            QIcon, QImageReader, QIntValidator, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
@@ -43,7 +43,7 @@ from .chat import (CHATS_DIR, ChatConfig, ChatSettings, Message, ModelInfo, Olla
                    Summary, fetch_models)
 from .chat_service import (CONDENSE, CONTINUE, MEMORY, REBUILD, REGENERATE, REPLY, REPLY_KINDS, SCENE, SUMMARISE,
                            ChatBusy)
-from .chat_session import CHARS_PER_TOKEN, Notice, Usage, num
+from .chat_session import CHARS_PER_TOKEN, Notice, Usage, num, worn_outfit
 from .gui_characters import draw_cover, load_cover, placeholder_cover
 from .service import IMAGE_SUFFIXES
 from .widgets import ElidedLabel, Switch, button, field, hline, icon_button, label, section_label, set_tone
@@ -949,16 +949,6 @@ class ChatPage(QWidget):
         self.memory_btn.setToolTip("This chat's memory: what the character remembers, and every change to it")
         self.memory_btn.clicked.connect(self.open_memory)
         hl.addWidget(self.memory_btn)
-        self.outfit_btn = button("Outfit", "shirt")
-        self.outfit_btn.clicked.connect(lambda: self._outfit_menu(
-            self.outfit_btn.mapToGlobal(self.outfit_btn.rect().bottomLeft())))
-        hl.addWidget(self.outfit_btn)
-        self.picture_btn = button("Picture", "image")
-        self._head_texts: Dict[QWidget, Tuple[str, str]] = {self.memory_btn: ("Memory", ""),
-                                                           self.picture_btn: ("Picture", "")}
-        self._head_compact = False
-        self.picture_btn.clicked.connect(self.picture)
-        hl.addWidget(self.picture_btn)
         more = icon_button("more", "More: summarise now, update memory, rename, delete")
         more.clicked.connect(lambda: self._chat_menu(more.mapToGlobal(more.rect().bottomLeft())))
         hl.addWidget(more)
@@ -985,8 +975,9 @@ class ChatPage(QWidget):
         cv.addWidget(self.attach_row)
         row = QHBoxLayout()
         row.setSpacing(10)
-        attach = icon_button("clip", "Attach an image (or paste one, or drop it here)", size=42, icon_size=19)
-        attach.clicked.connect(self._choose_images)
+        self.menu_btn = icon_button("menu", "Attach an image, picture the scene, change the outfit", size=42,
+                                    icon_size=19)
+        self.menu_btn.clicked.connect(self._composer_menu)
         self.input = Composer()
         self.input.submit.connect(self.send)
         self.input.images.connect(self.add_attachments)
@@ -995,7 +986,7 @@ class ChatPage(QWidget):
         self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.send_btn.setMinimumHeight(46)
         self.send_btn.clicked.connect(self._send_or_stop)
-        row.addWidget(attach, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addWidget(self.menu_btn, 0, Qt.AlignmentFlag.AlignBottom)
         row.addWidget(self.input, 1)
         row.addWidget(self.send_btn, 0, Qt.AlignmentFlag.AlignBottom)
         cv.addLayout(row)
@@ -1403,73 +1394,69 @@ class ChatPage(QWidget):
             n = len(mem.pinned) + len(mem.remembered)
         except (OSError, LookupError):
             n = 0
-        self._head_text(self.memory_btn, f"Memory · {n}" if n else "Memory", str(n) if n else "")
-        self._update_picture_btn()
-        self._update_outfit_btn()
-
-    def _head_text(self, btn: QPushButton, full: str, compact: str = "") -> None:
-        """A header button's label, and the one it has when the header is too narrow (icon only)."""
-        self._head_texts[btn] = (full, compact)
-        btn.setText(compact if self._head_compact else full)
-        self._fit_header()
-
-    def _fit_header(self) -> None:
-        """Header buttons drop their labels when the chat pane is too narrow for them and a title."""
-        if not hasattr(self, "_head_texts"):
-            return
-        fm = self.memory_btn.fontMetrics()
-        shown = [b for b in self._head_texts if not b.isHidden()]
-        labels = sum(fm.horizontalAdvance(self._head_texts[b][0]) + 8 for b in shown)
-        icons = sum(40 for b in shown)
-        need = 34 + 52 + 180 + 156 + labels + icons + 12 * len(shown) + 48
-        compact = self.right.width() < need
-        if compact != self._head_compact:
-            self._head_compact = compact
-            for b, (full, short) in self._head_texts.items():
-                b.setText(short if compact else full)
-
-    def resizeEvent(self, e) -> None:
-        super().resizeEvent(e)
-        self._fit_header()
+        self.memory_btn.setText(f"Memory · {n}" if n else "Memory")
 
     def _worn(self) -> Tuple[Optional[Character], Optional[Any]]:
         """(the open chat's character, the outfit it wears in this chat)."""
         char = self.characters().get(self.cid) if self.cid else None
-        if char is None or self.chat is None or self.chat.outfit == NO_OUTFIT:
-            return char, None
-        return char, char.outfit(self.chat.outfit) or char.default()
+        return char, (worn_outfit(char, self.chat.outfit) if self.chat is not None else None)
 
-    def _update_outfit_btn(self) -> None:
-        char, worn = self._worn()
-        self.outfit_btn.setVisible(bool(char and char.outfits))
-        if not (char and char.outfits):
-            self._fit_header()
-            return
-        name = worn.name if worn else "No outfit"
-        self._head_text(self.outfit_btn, name if len(name) <= 18 else name[:17] + "…")
-        self.outfit_btn.setToolTip(
-            f"What {char.name} is wearing in this chat: {name}. {char.name} is told so, and pictures of the "
-            "scene draw it (the scene only adds pose, action, place and framing). Click to change.")
+    def _picture_state(self) -> Tuple[bool, str]:
+        """Whether "Picture the scene" can run now, and its tooltip (why not, or what it does)."""
+        key, name = self.key, self._name(self.cid)
+        has_reply = self.chat is not None and any(m.role == "assistant" for m in self.chat.messages)
+        busy = bool(key and self.pictures is not None and self.pictures.pending(*key))
+        if self.pictures is None:
+            return False, "The image engine isn't set up yet"
+        if self.cid and self.cid not in self.characters():
+            return False, "The character was deleted: there's no one to draw"
+        if busy:
+            return False, "A picture of this chat is on its way"
+        if not has_reply:
+            return False, f"Nothing to picture yet: {name} hasn't replied"
+        return bool(key), (f"Draw {name} as they are in the last reply: the chat model writes the scene, the image "
+                           f"model draws it with {name}'s prompt and outfit, and the picture goes on that reply (and "
+                           f"in the gallery). {name} sees it too.")
 
-    def _outfit_menu(self, pos) -> None:
-        char, worn = self._worn()
-        key = self.key
-        if char is None or key is None or self.chat is None:
-            return
+    def _composer_menu(self) -> None:
+        """The ☰ by the message box: attach, picture the scene, and the outfit, as one list."""
+        m = self.composer_menu()
+        if m is not None:
+            m.exec(self.menu_btn.mapToGlobal(QPoint(0, -m.sizeHint().height() - 6)))
+
+    def composer_menu(self) -> Optional[QMenu]:
+        """The ☰ menu for the open chat, built fresh (None without a chat)."""
+        if self.key is None:
+            return None
         m = QMenu(self)
-        for o in char.outfits:
-            label_ = o.name + ("  (usual)" if o.id == char.default_outfit else "")
-            a = m.addAction(label_, lambda oid=o.id: self.set_outfit(oid))
-            a.setCheckable(True)
-            a.setChecked(worn is not None and worn.id == o.id)
-            if o.prompt.strip():
-                a.setToolTip(o.prompt.strip())
-        m.addSeparator()
-        a = m.addAction("No outfit (base prompt only)", lambda: self.set_outfit(NO_OUTFIT))
-        a.setCheckable(True)
-        a.setChecked(worn is None)
         m.setToolTipsVisible(True)
-        m.exec(pos)
+        a = m.addAction(theme.icon("clip", theme.TEXT2, size=16), "Attach an image…", self._choose_images)
+        a.setToolTip("Or paste one, or drop it on the chat")
+        a.setEnabled(len(self.attachments) < 8)
+        ok, tip = self._picture_state()
+        busy = bool(self.pictures is not None and self.pictures.pending(*self.key))
+        a = m.addAction(theme.icon("image", theme.TEXT2, size=16),
+                        "Picturing the scene…" if busy else "Picture the scene", self.picture)
+        a.setEnabled(ok)
+        a.setToolTip(tip)
+        char, worn = self._worn()
+        if char is not None and char.outfits:
+            m.addSeparator()
+            head = m.addAction(theme.icon("shirt", theme.TEXT3, size=16), f"Outfit: {worn.name if worn else 'none'}")
+            head.setEnabled(False)
+            head.setToolTip(f"What {char.name} is wearing in this chat. {char.name} is told so, and pictures of the "
+                            "scene draw it (the scene only adds pose, action, place and framing).")
+            for o in char.outfits:
+                a = m.addAction(o.name + ("  (usual)" if o.id == char.default_outfit else ""),
+                                lambda oid=o.id: self.set_outfit(oid))
+                a.setCheckable(True)
+                a.setChecked(worn is not None and worn.id == o.id)
+                if o.prompt.strip():
+                    a.setToolTip(o.prompt.strip())
+            a = m.addAction("No outfit (base prompt only)", lambda: self.set_outfit(NO_OUTFIT))
+            a.setCheckable(True)
+            a.setChecked(worn is None)
+        return m
 
     def set_outfit(self, outfit: str) -> None:
         if self.key is None or self.chat is None or outfit == self.chat.outfit:
@@ -1489,25 +1476,6 @@ class ChatPage(QWidget):
     def set_pictures(self, pictures) -> None:
         """``chat_pictures.ScenePictures``: made once the window has its image engine."""
         self.pictures = pictures
-        self._update_picture_btn()
-
-    def _update_picture_btn(self) -> None:
-        key, name = self.key, self._name(self.cid)
-        has_reply = self.chat is not None and any(m.role == "assistant" for m in self.chat.messages)
-        busy = bool(key and self.pictures is not None and self.pictures.pending(*key))
-        self.picture_btn.setEnabled(bool(key) and self.pictures is not None and has_reply and not busy and
-                                    self.cid in self.characters())
-        if self.cid and self.cid not in self.characters():
-            tip = "The character was deleted: there's no one to draw"
-        elif busy:
-            tip = "A picture of this chat is on its way"
-        elif not has_reply:
-            tip = f"Nothing to picture yet: {name} hasn't replied"
-        else:
-            tip = (f"Draw {name} as they are in the last reply: the chat model writes the scene, the image model "
-                   f"draws it with {name}'s prompt and outfit, and the picture goes on that reply (and in the "
-                   f"gallery). {name} sees it too.")
-        self.picture_btn.setToolTip(tip)
 
     def picture(self) -> None:
         """Picture the scene at the last reply."""
@@ -1523,7 +1491,6 @@ class ChatPage(QWidget):
             QMessageBox.warning(self, "Picture", str(e))
             return
         self.errors.pop(key, None)
-        self._update_picture_btn()
         self._render()
 
     def _update_meter(self) -> None:
@@ -2200,7 +2167,6 @@ class ChatPage(QWidget):
                 elif ev["outcome"] == "done":
                     self.status.emit("Picture added to the chat" if ev["attached"] else ev["message"])
             if pkey == key:
-                self._update_picture_btn()
                 self._render()
         elif t == "chat_settings_saved":
             self._fill_characters()

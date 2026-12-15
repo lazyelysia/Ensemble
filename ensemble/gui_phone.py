@@ -34,11 +34,13 @@ class PhoneHost(QObject):
     code_changed = Signal(str)    # a new pairing code
     paired = Signal(str)          # name of a device that just paired
 
-    def __init__(self, library: Library, runner: JobRunner, parent: Optional[QObject] = None, chats=None) -> None:
+    def __init__(self, library: Library, runner: JobRunner, parent: Optional[QObject] = None, chats=None,
+                 pictures=None) -> None:
         super().__init__(parent)
         self.library = library
         self.runner = runner
         self.chats = chats            # the window's chat_service.Chats: phone chats go through it too
+        self.pictures = pictures      # ... and its chat_pictures.ScenePictures
         self.index: Optional[ImageIndex] = None
         self.hub: Optional[server.Hub] = None
         self.server: Optional[server.Server] = None
@@ -62,7 +64,7 @@ class PhoneHost(QObject):
             self.stop()
         if self.hub is None:  # one hub and index for the window's life: they subscribe to the runner
             self.index = ImageIndex(self.library)
-            self.hub = server.Hub(self.library, self.index, self.runner, self.chats)
+            self.hub = server.Hub(self.library, self.index, self.runner, self.chats, self.pictures)
         self.host = server.lan_address()
         hosts = [self.host] if self.host == "127.0.0.1" else [self.host, "127.0.0.1"]
         try:

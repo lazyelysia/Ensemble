@@ -335,6 +335,14 @@ def sees_images(client: OllamaClient, model: str) -> bool:
     return _VISION[model]
 
 
+def worn_outfit(char: Optional[Character], outfit: str) -> Optional[characters.Outfit]:
+    """The outfit ``char`` wears in a chat whose ``Chat.outfit`` is ``outfit``: that one, else (none
+    picked, or it was deleted) the character's default; None for "no outfit" or no character."""
+    if char is None or outfit == characters.NO_OUTFIT:
+        return None
+    return char.outfit(outfit) or char.default()
+
+
 # ------------------------------------------------------------------ the session
 class ChatSession:
     """One chat, loaded. The caller (``chat_service.Chats``) keeps one operation at a time; only
@@ -375,10 +383,7 @@ class ChatSession:
     def worn(self, char: Optional[Character] = None) -> Optional[characters.Outfit]:
         """The outfit the character wears in this chat: the chat's pick, else (none picked, or
         it was deleted) the character's default; None for "no outfit" or a character without."""
-        char = char if char is not None else self.character()
-        if char is None or self.chat.outfit == characters.NO_OUTFIT:
-            return None
-        return char.outfit(self.chat.outfit) or char.default()
+        return worn_outfit(char if char is not None else self.character(), self.chat.outfit)
 
     def set_outfit(self, outfit: str) -> None:
         """What the character wears in this chat: an outfit id, characters.NO_OUTFIT, or "" (its
