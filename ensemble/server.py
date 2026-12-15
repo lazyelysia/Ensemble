@@ -15,7 +15,7 @@ Security:
 - Everything except ``GET info`` and ``POST pair`` needs ``Authorization: Bearer <token>``.
 - Image ids are checked by ``ImageIndex.image_path`` (no path from a client is trusted).
 
-State (certificate, key, devices) lives in ``~/.config/anima-generator/server/``, never in the
+State (certificate, key, devices) lives in ``~/.config/ensemble/server/``, never in the
 project folder.
 
 API v1 (see notes/plans/android-app.md). Writes go through ``Library``, so the desktop app (when it
@@ -81,7 +81,7 @@ from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
 
 API_VERSION = 1
 DEFAULT_PORT = 8765
-STATE_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anima-generator" / "server"
+STATE_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ensemble" / "server"
 THUMB_DIR = CACHE_DIR / "thumbs"
 MODEL_FOLDERS = ("diffusion_models", "loras", "vae", "text_encoders", "upscale_models")
 LIST_KEYS = {"diffusion_models": "models", "loras": "loras", "vae": "vaes", "text_encoders": "text_encoders",
@@ -105,13 +105,13 @@ def ensure_certificate(folder: Path = STATE_DIR) -> Tuple[Path, Path, str]:
     cert_path, key_path = folder / "cert.pem", folder / "key.pem"
     if not (cert_path.is_file() and key_path.is_file()):
         key = ec.generate_private_key(ec.SECP256R1())
-        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "anima-generator")])
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "ensemble")])
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
                 .serial_number(x509.random_serial_number())
                 .not_valid_before(now - datetime.timedelta(days=1))
                 .not_valid_after(now + datetime.timedelta(days=3650))
-                .add_extension(x509.SubjectAlternativeName([x509.DNSName("anima-generator")]), critical=False)
+                .add_extension(x509.SubjectAlternativeName([x509.DNSName("ensemble")]), critical=False)
                 .sign(key, hashes.SHA256()))
         _write_private(key_path, key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                                    serialization.NoEncryption()))
@@ -550,7 +550,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
 
     # ------------------------------------------------------------------ connection
     async def info(request):
-        return web.json_response({"app": "anima-generator", "api": API_VERSION, "name": socket.gethostname(),
+        return web.json_response({"app": "ensemble", "api": API_VERSION, "name": socket.gethostname(),
                                   "engine": hub.engine_state, "engine_error": hub.engine_error or None})
 
     async def pair(request):
@@ -1045,7 +1045,7 @@ def lan_address() -> str:
 
 def pairing_link(host: str, port: int, code: str, fingerprint: str) -> str:
     """What the QR code holds: everything the phone needs to connect and pair."""
-    return f"anima://pair?h={host}&p={port}&c={code.replace('-', '')}&f={fingerprint}"
+    return f"ensemble://pair?h={host}&p={port}&c={code.replace('-', '')}&f={fingerprint}"
 
 
 def _use_deps() -> None:
@@ -1053,11 +1053,11 @@ def _use_deps() -> None:
         sys.path.append(str(DEPS))
 
 
-SERVICE_TYPE = "_anima._tcp.local."
+SERVICE_TYPE = "_ensemble._tcp.local."
 
 
 class Advertiser:
-    """Announces the server on the local network (mDNS / DNS-SD, ``_anima._tcp``) so a paired
+    """Announces the server on the local network (mDNS / DNS-SD, ``_ensemble._tcp``) so a paired
     phone finds it again after the PC's address changes. The TXT record carries the API version
     and the certificate fingerprint, which the phone matches against the one it pinned. Does
     nothing (logs once) without the ``zeroconf`` package."""
@@ -1077,7 +1077,7 @@ class Advertiser:
             logging.info("not announcing on the network: the zeroconf package isn't installed "
                          "(<engine python> -m pip install --target deps zeroconf)")
             return False
-        label = "".join(ch if ch.isalnum() or ch in "-_ " else "-" for ch in name)[:50] or "anima-generator"
+        label = "".join(ch if ch.isalnum() or ch in "-_ " else "-" for ch in name)[:50] or "ensemble"
         try:
             self._info = ServiceInfo(SERVICE_TYPE, f"{label}.{SERVICE_TYPE}", port=port,
                                      addresses=[socket.inet_aton(a) for a in addrs],

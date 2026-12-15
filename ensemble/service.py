@@ -49,7 +49,7 @@ from .workflow import get_loras, load_workflow
 MAX_SEED = 2**32 - 1
 MAX_COUNT = 100  # images per generate job (the window's stepper allows the same)
 IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
-CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "anima-generator"
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ensemble"
 INDEX_CACHE = CACHE_DIR / "library.json"
 
 # Settings fields the Generate form edits (and saves to the config file); also the only fields a

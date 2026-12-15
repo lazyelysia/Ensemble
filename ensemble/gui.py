@@ -71,7 +71,7 @@ from .service import (FORM_FIELDS, IMAGE_SUFFIXES, MAX_SEED, GenerateJob, JobRun
                       describe_job, loaded_settings, read_params, strip_template)
 from .trash import Trash
 
-APP_NAME = "anima-generator"
+APP_NAME = "ensemble"
 PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
 # Form fields (service.FORM_FIELDS) that are combos, filled once ComfyUI has listed the files.
 NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "sampler", "scheduler", "upscale_model")
@@ -230,7 +230,7 @@ class MainWindow(QMainWindow):
     def __init__(self, config: Optional[str], comfy_dir: Optional[str], verbose: bool,
                  fast_disk: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle("Anima Generator")
+        self.setWindowTitle("Ensemble")
         self.setAcceptDrops(True)
         self.qs = QSettings(APP_NAME, APP_NAME)
         self.config_arg = config
@@ -557,12 +557,12 @@ class MainWindow(QMainWindow):
         v = QVBoxLayout(rail)
         v.setContentsMargins(10, 14, 10, 14)
         v.setSpacing(6)
-        logo = QLabel("A")
+        logo = QLabel("E")
         logo.setObjectName("logo")
         logo.setFixedSize(36, 36)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         logo.setFont(theme.font(19, QFont.Weight.Bold, heading=True))
-        logo.setToolTip("Anima Generator")
+        logo.setToolTip("Ensemble")
         v.addWidget(logo, 0, Qt.AlignmentFlag.AlignHCenter)
         v.addSpacing(18)
 
@@ -2450,11 +2450,11 @@ def _rounded(pm: QPixmap, w: int, h: int, radius: float) -> QPixmap:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(description="Anima Generator GUI")
+    ap = argparse.ArgumentParser(description="Ensemble GUI")
     ap.add_argument("-c", "--config", default=None,
-                    help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
+                    help="config file (default: $ENSEMBLE_CONFIG, ./config.ini, ~/.config/ensemble/config.ini)")
     ap.add_argument("--comfy-dir", default=None,
-                    help="ComfyUI checkout (default: $ANIMA_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
+                    help="ComfyUI checkout (default: $ENSEMBLE_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
     ap.add_argument("--fast-disk", action="store_true",
                     help="keep model weights backed by the model files instead of copying them "
                          "into RAM: much less RAM, may be slower on slow disks")
@@ -2466,7 +2466,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     QGuiApplication.setDesktopFileName(APP_NAME)
     app = QApplication([sys.argv[0], *qt_args])
     app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName("Anima Generator")
+    app.setApplicationDisplayName("Ensemble")
     theme.apply(app)
     win = MainWindow(a.config, a.comfy_dir, a.verbose, a.fast_disk)
     win.show()

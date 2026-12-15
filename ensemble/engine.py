@@ -21,14 +21,14 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-COMFY_DIR_ENV = "ANIMA_COMFY_DIR"
+COMFY_DIR_ENV = "ENSEMBLE_COMFY_DIR"
 
 # Output node classes in a workflow that get swapped for the in-memory capture node.
 _SAVE_NODE_TYPES = ("SaveImage", "PreviewImage")
-_CAPTURE_NODE_TYPE = "AnimaCaptureImage"
+_CAPTURE_NODE_TYPE = "EnsembleCaptureImage"
 # LoadImage nodes whose image is supplied in memory get swapped for this node.
 _LOAD_NODE_TYPES = ("LoadImage",)
-_INPUT_NODE_TYPE = "AnimaLoadImage"
+_INPUT_NODE_TYPE = "EnsembleLoadImage"
 
 ProgressCallback = Callable[[dict], None]
 
@@ -77,7 +77,7 @@ class _HeadlessServer:
 
 
 def find_comfy_dir(explicit: Optional[str] = None, configured: Optional[str] = None) -> Optional[str]:
-    """The ComfyUI checkout to use: ``--comfy-dir``, else $ANIMA_COMFY_DIR, else the config's
+    """The ComfyUI checkout to use: ``--comfy-dir``, else $ENSEMBLE_COMFY_DIR, else the config's
     ``[ENGINE] comfy_dir``. None when none is set; ``Engine.start`` then explains."""
     d = explicit or os.environ.get(COMFY_DIR_ENV) or configured
     return os.path.expanduser(d) if d else None
@@ -91,7 +91,7 @@ class Engine:
         self.fast_disk = fast_disk
         self._lock = threading.Lock()
         self._captured: dict[str, list] = {}
-        self._inputs: dict[str, Any] = {}  # content key -> PIL image, for AnimaLoadImage
+        self._inputs: dict[str, Any] = {}  # content key -> PIL image, for EnsembleLoadImage
         self._server = _HeadlessServer()
         self._started = False
 
@@ -219,7 +219,7 @@ class Engine:
     def _make_capture_node(self):
         captured = self._captured
 
-        class AnimaCaptureImage:
+        class EnsembleCaptureImage:
             """Output node that hands decoded images back in memory instead of writing files."""
 
             @classmethod
@@ -239,12 +239,12 @@ class Engine:
                 captured.setdefault(str(unique_id), []).append(images.detach().cpu().clone())
                 return {"ui": {}}
 
-        return AnimaCaptureImage
+        return EnsembleCaptureImage
 
     def _make_input_node(self):
         inputs = self._inputs
 
-        class AnimaLoadImage:
+        class EnsembleLoadImage:
             """LoadImage that takes the image from memory instead of ComfyUI's input dir.
 
             ``image`` is a key derived from the pixel content, so the executor's cache is
@@ -264,7 +264,7 @@ class Engine:
                     raise ValueError(f"no in-memory image for key {image!r}")
                 return pil_to_tensor(inputs[image])
 
-        return AnimaLoadImage
+        return EnsembleLoadImage
 
     def _progress_hook(self, value, total, preview_image, prompt_id=None, node_id=None):
         from comfy_execution.utils import get_executing_context
@@ -404,7 +404,7 @@ def _image_key(img) -> str:
     import hashlib
     h = hashlib.sha256(f"{img.mode}:{img.size}".encode())
     h.update(img.tobytes())
-    return f"anima-input-{h.hexdigest()[:24]}"
+    return f"ensemble-input-{h.hexdigest()[:24]}"
 
 
 def _format_validation_error(error, node_errors, wf) -> str:

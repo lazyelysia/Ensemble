@@ -3,8 +3,8 @@
 and runs the given script (generate.py or gui.py) with it.
 
 Standard library only, so it runs with any python3. The interpreter is the first of:
-$ANIMA_PYTHON, the config's ``[ENGINE] python``, ``venv/`` or ``.venv/`` inside the ComfyUI
-folder (``--comfy-dir``, $ANIMA_COMFY_DIR or ``[ENGINE] comfy_dir``), else this python.
+$ENSEMBLE_PYTHON, the config's ``[ENGINE] python``, ``venv/`` or ``.venv/`` inside the ComfyUI
+folder (``--comfy-dir``, $ENSEMBLE_COMFY_DIR or ``[ENGINE] comfy_dir``), else this python.
 
     launch.py SCRIPT [ARGS...]
 """
@@ -17,8 +17,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from anima_generator.engine import find_comfy_dir  # noqa: E402  (stdlib-only at import time)
-from anima_generator.settings import load_settings  # noqa: E402
+from ensemble.engine import find_comfy_dir  # noqa: E402  (stdlib-only at import time)
+from ensemble.settings import load_settings  # noqa: E402
 
 
 def option(args, *names):
@@ -51,14 +51,14 @@ def main():
     except (FileNotFoundError, ValueError) as e:
         sys.exit(f"error: {e}")
 
-    python = (os.environ.get("ANIMA_PYTHON")
+    python = (os.environ.get("ENSEMBLE_PYTHON")
               or (os.path.expanduser(settings.python) if settings.python else None)
               or venv_python(find_comfy_dir(option(args, "--comfy-dir"), settings.comfy_dir)))
     if python is None:
         if importlib.util.find_spec("torch") is None:
             sys.exit("error: no Python with ComfyUI's dependencies found. Set python (ComfyUI's venv, "
                      "e.g. ~/ComfyUI/venv/bin/python) in the [ENGINE] section of config.ini, "
-                     "or set $ANIMA_PYTHON.")
+                     "or set $ENSEMBLE_PYTHON.")
         python = sys.executable
     elif not os.access(python, os.X_OK):
         sys.exit(f"error: python not found or not executable: {python} (check [ENGINE] python in config.ini)")

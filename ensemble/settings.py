@@ -48,7 +48,7 @@ from .workflow import (bypass_upscale_models, find_prompt_node_ids, get_loras, i
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 CONFIG_SEARCH = (
     PROJECT_DIR / "config.ini",
-    Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "anima-generator" / "config.ini",
+    Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "ensemble" / "config.ini",
 )
 # Tracked defaults; config.ini itself is local (gitignored). Read when no config.ini exists,
 # and copied to config.ini the first time the GUI saves.
@@ -164,9 +164,9 @@ _PLACEHOLDERS = ("YOUR_CHECKPOINT_NAME_HERE.safetensors",)
 
 
 def find_config(path: Optional[str] = None) -> Optional[Path]:
-    """Explicit path, else $ANIMA_CONFIG, else the first of CONFIG_SEARCH that exists, else
+    """Explicit path, else $ENSEMBLE_CONFIG, else the first of CONFIG_SEARCH that exists, else
     the shipped config.example.ini."""
-    explicit = path or os.environ.get("ANIMA_CONFIG")
+    explicit = path or os.environ.get("ENSEMBLE_CONFIG")
     if explicit:
         p = Path(explicit).expanduser()
         if not p.is_file():

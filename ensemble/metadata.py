@@ -47,9 +47,10 @@ MODEL_LOADERS = {"UNETLoader": ("diffusion_models", "unet_name"),
                  "CheckpointLoaderSimple": ("checkpoints", "ckpt_name"),
                  "CheckpointLoader": ("checkpoints", "ckpt_name")}
 LORA_LOADERS = ("LoraLoader", "LoraLoaderModelOnly")
-OUTPUT_TYPES = ("SaveImage", "PreviewImage", "AnimaCaptureImage")
+# AnimaCaptureImage: the capture node's name before the rename to Ensemble, in older images.
+OUTPUT_TYPES = ("SaveImage", "PreviewImage", "EnsembleCaptureImage", "AnimaCaptureImage")
 
-HASH_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "anima-generator" / "hashes.json"
+HASH_CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "ensemble" / "hashes.json"
 
 
 # --------------------------------------------------------------------------- hashing

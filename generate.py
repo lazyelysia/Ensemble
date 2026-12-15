@@ -12,7 +12,7 @@
     ./generate.py --serve                         # run headless for the phone app (LAN, HTTPS, paired devices; ./run-headless.sh)
 
 Settings come from the workflow JSON, then the config file (config.ini, see
-anima_generator/settings.py), then these flags. Model, LoRA and VAE names may be
+ensemble/settings.py), then these flags. Model, LoRA and VAE names may be
 given without folder or extension.
 """
 
@@ -27,14 +27,14 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from anima_generator import characters, lorapacks, trash
-from anima_generator.engine import Engine, WorkflowError, find_comfy_dir
-from anima_generator.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
+from ensemble import characters, lorapacks, trash
+from ensemble.engine import Engine, WorkflowError, find_comfy_dir
+from ensemble.pipeline import (Source, copy_workflow, inherit, latent_size, load_source,
                                       save_images, stamp)
-from anima_generator.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
+from ensemble.settings import (DEFAULT_IMG2IMG_WORKFLOW, DEFAULT_TXT2IMG_WORKFLOW, Settings,
                                       load_settings, missing_models, parse_loras, populate,
                                       resolve_names)
-from anima_generator.workflow import get_loras, load_workflow
+from ensemble.workflow import get_loras, load_workflow
 
 LISTABLE = {"models": "diffusion_models", "checkpoints": "checkpoints", "loras": "loras",
             "vaes": "vae", "text-encoders": "text_encoders", "upscalers": "upscale_models",
@@ -58,7 +58,7 @@ def main() -> int:
     ap.add_argument("-w", "--workflow", default=None,
                     help=f"txt2img API workflow JSON (default: config, else {DEFAULT_TXT2IMG_WORKFLOW})")
     ap.add_argument("-c", "--config", default=None,
-                    help="config file (default: $ANIMA_CONFIG, ./config.ini, ~/.config/anima-generator/config.ini)")
+                    help="config file (default: $ENSEMBLE_CONFIG, ./config.ini, ~/.config/ensemble/config.ini)")
     ap.add_argument("-o", "--out", default=None, help="output directory (default: the character's output folder "
                                                       "for images made with one, else the config's [OUTPUT] dir, "
                                                       "else ./output)")
@@ -119,7 +119,7 @@ def main() -> int:
     t.add_argument("--older-than", type=float, metavar="DAYS",
                    help="with --empty-trash or --list trash: only images trashed more than DAYS days ago")
     t.add_argument("-y", "--yes", action="store_true", help="with --empty-trash: don't ask")
-    s = ap.add_argument_group("phone server (see anima_generator/server.py)")
+    s = ap.add_argument_group("phone server (see ensemble/server.py)")
     s.add_argument("--serve", action="store_true",
                    help="start the engine and serve the phone app over HTTPS on the local network until Ctrl+C; "
                         "prints a pairing code")
@@ -130,7 +130,7 @@ def main() -> int:
                     help="print the populated workflow JSON and exit, without loading ComfyUI "
                          "(names are not resolved)")
     ap.add_argument("--comfy-dir", default=None,
-                    help="ComfyUI checkout (default: $ANIMA_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
+                    help="ComfyUI checkout (default: $ENSEMBLE_COMFY_DIR, else the config's [ENGINE] comfy_dir)")
     ap.add_argument("--fast-disk", action="store_true",
                     help="keep model weights backed by the model files instead of copying them "
                          "into RAM: much less RAM, may be slower on slow disks")
@@ -146,7 +146,7 @@ def main() -> int:
     if a.serve:
         if a.prompt is not None or a.list or a.img2img or a.character or a.empty_trash:
             ap.error("--serve doesn't combine with generating, lists or the trash")
-        from anima_generator import server
+        from ensemble import server
         return server.serve(a.config, a.comfy_dir, a.port, a.host, a.verbose, a.fast_disk)
     if (a.port is not None or a.host is not None) and not a.serve:
         ap.error("--port and --host go with --serve")

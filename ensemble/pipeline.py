@@ -131,7 +131,7 @@ def png_metadata(workflow: dict, size: tuple, source_size: Optional[tuple] = Non
     except ImportError:
         version = "ComfyUI"
     info = PngInfo()
-    params = build_parameters(workflow, size, version=f"anima-generator {version}", source_size=source_size)
+    params = build_parameters(workflow, size, version=f"Ensemble {version}", source_size=source_size)
     if params:
         info.add_text("parameters", params)
     info.add_text("prompt", json.dumps(workflow))

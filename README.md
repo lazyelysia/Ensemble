@@ -1,4 +1,4 @@
-# anima-generator
+# Ensemble
 
 Runs ComfyUI API-format workflows **in-process**: no ComfyUI server, HTTP or websocket.
 ComfyUI is imported as a library from an existing checkout and runs with that checkout's venv.
@@ -11,14 +11,14 @@ comfy_dir = ~/ComfyUI
 python = ~/ComfyUI/venv/bin/python
 ```
 
-`--comfy-dir` / `ANIMA_COMFY_DIR` and `ANIMA_PYTHON` override them. `run.sh`, `run-gui.sh` and `run-headless.sh` start
+`--comfy-dir` / `ENSEMBLE_COMFY_DIR` and `ENSEMBLE_PYTHON` override them. `run.sh`, `run-gui.sh` and `run-headless.sh` start
 `launch.py` with the system `python3`, which picks the interpreter and runs the app with it.
 
 ## Usage
 
 ```sh
 ./run.sh "1girl, silver hair, night city, rain" -n "worst quality, blurry" --seed 42
-./run.sh "..." --count 4 -o ~/Pictures/anima        # 4 images, consecutive seeds
+./run.sh "..." --count 4 -o ~/Pictures/ensemble       # 4 images, consecutive seeds
 ./run.sh "..." -w path/to/other-workflow-api.json
 ./run.sh "..." -m my-model --lora my-lora:0.6 --steps 8 -W 832 -H 1216
 ./run.sh "..." --lora my-lora:0.6 --lora other-lora:0.4  # chain LoRAs, applied in order
@@ -63,7 +63,7 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   recent images, and a Details / Queue panel), **Characters** (Ctrl+2, see below), **Gallery** (Ctrl+3: the output
   folder as a searchable grid, filterable by txt2img / refined / with LoRAs) and **Settings** (Ctrl+,). The menu
   button at the bottom of the rail has Open image, the output folder options and Quit. The look (dark, teal accent)
-  lives in `anima_generator/theme.py`.
+  lives in `ensemble/theme.py`.
 - **The form is the config file.** It shows the config's values (where the config sets none, the workflow's own
   value, so there is no "(workflow's)" option), and each change is written back into the config file in place,
   comments kept, like the Discord bot's slash commands do. The CLI and the bot then use exactly what the GUI shows.
@@ -105,10 +105,10 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
   `trash/` in the project folder. **Recently deleted** (Ctrl+4) shows how much space the trash takes, and restores
   images to where they were or deletes them for good. It never empties itself; use Empty trash or `--empty-trash`.
 - The prompt, negative, seed mode, active character and window layout are the window's own
-  (`~/.config/anima-generator/anima-generator.conf`); everything else is in the config file.
+  (`~/.config/ensemble/ensemble.conf`); everything else is in the config file.
 - The `Engine` runs on a worker thread for the life of the window, and closing the window waits for it to
   unload the models (see Shutdown below).
-- The GUI is a front end on a Qt-free core, `anima_generator/service.py`: `JobRunner` owns the engine and
+- The GUI is a front end on a Qt-free core, `ensemble/service.py`: `JobRunner` owns the engine and
   the job queue, `Library` is the only writer of the trash, characters, LoRA packs and the config file (the
   window's views follow its events), and `ImageIndex` lists every image by id with a change counter. It's
   the base for a planned phone companion app that drives the PC over the local network.
@@ -116,8 +116,8 @@ PySide6 is kept out of ComfyUI's venv, in `./deps` (gitignored). Install it once
 ## Settings
 
 Each setting is taken from the first of these that sets it: CLI flags, then the config file, then the
-workflow JSON. The config file is the first of `--config`, `$ANIMA_CONFIG`, `./config.ini` and
-`~/.config/anima-generator/config.ini` that exists, else the tracked `config.example.ini`. `config.ini` is
+workflow JSON. The config file is the first of `--config`, `$ENSEMBLE_CONFIG`, `./config.ini` and
+`~/.config/ensemble/config.ini` that exists, else the tracked `config.example.ini`. `config.ini` is
 gitignored: the GUI creates it from the example the first time it saves a change.
 The shipped workflows name no model files (their loaders are blank and they have no LoRA node), so the config
 must set the diffusion model, VAE, text encoder and upscale model; the GUI's combos pick the first file found
@@ -138,7 +138,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[UPSCALE]` | `workflow`, `scale` (net factor, default 1.25), `upscale_model` | `--img2img-workflow`, `--upscale-by`, `--upscale-model` |
 | `[OUTPUT]` | `dir` (default `./output`) | `-o` |
 | `[CHARACTERS]` | `dir` (default `characters/` next to the config file) | `-C` / `--character` |
-| `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ANIMA_PYTHON`, `--fast-disk` |
+| `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ENSEMBLE_PYTHON`, `--fast-disk` |
 
 Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
 too (empty keeps the workflow's). The GUI writes this file (`settings.update_config`): it rewrites the keys that
@@ -240,7 +240,7 @@ folder is on the Settings page.
 - The target size is the input size × `--upscale-by`, rounded to a multiple of 16. With a factor of 1 or less,
   the upscale model is skipped and the image goes straight to `ImageScale`.
 - The input image is passed in memory. `Engine.generate(wf, images={name: pil_image})` swaps every `LoadImage`
-  node whose `image` is `name` for an internal `AnimaLoadImage` node, keyed by the pixel content, so the
+  node whose `image` is `name` for an internal `EnsembleLoadImage` node, keyed by the pixel content, so the
   executor cache is reused only for the same image. Nothing is written to ComfyUI's `input/` dir.
 - `-i IMAGE` (repeatable) refines existing images. With no prompt on the command line, the prompt, negative and
   seed stored in the image are reused (from its ComfyUI `prompt` chunk, else its A1111 `parameters` text). The
@@ -258,7 +258,7 @@ folder is on the Settings page.
 
 PNGs go to `./output/` by default and carry two text chunks:
 
-- `parameters`: A1111-style generation info (`anima_generator/metadata.py`), which Civitai,
+- `parameters`: A1111-style generation info (`ensemble/metadata.py`), which Civitai,
   A1111/Forge "PNG Info" and most image browsers read:
   ```
   1girl, witch hat <lora:my-lora:0.6>
@@ -268,7 +268,7 @@ PNGs go to `./output/` by default and carry two text chunks:
   Values come from tracing the executed graph upstream from the output node. LoRAs at strength 0
   are left out. Hashes are AutoV2 (the first 10 hex characters of the SHA-256), which Civitai uses
   to link resources. They come from a `<model>.sha256` sidecar file if one exists; otherwise they
-  are computed once and cached in `~/.cache/anima-generator/hashes.json`.
+  are computed once and cached in `~/.cache/ensemble/hashes.json`.
 - `prompt`: the submitted ComfyUI API workflow, so the PNG can be dragged back into ComfyUI.
   Civitai's A1111 parser runs first and accepts an embedded ComfyUI graph alongside it.
 
@@ -303,20 +303,20 @@ at a time on a GPU with little VRAM, since each loads the models.
   `<your [ENGINE] python> -m pip install --target deps segno`; without it `--serve` prints the link and code only).
   A code works once, for 10 minutes (New code in the dialog, Enter with `--serve`). Each paired device gets its
   own token; only a hash of it is stored.
-- **Found on the network:** while it runs, the server announces itself over mDNS (`_anima._tcp`, with its
+- **Found on the network:** while it runs, the server announces itself over mDNS (`_ensemble._tcp`, with its
   certificate fingerprint), so the phone lists it and finds it again when the PC's address changes. Needs
   `zeroconf`: `<your [ENGINE] python> -m pip install --target deps zeroconf`; without it, pairing and
   connecting by address still work.
-- The certificate, key and paired devices live in `~/.config/anima-generator/server/`, never in the project.
+- The certificate, key and paired devices live in `~/.config/ensemble/server/`, never in the project.
   Delete `devices.json` there to unpair everything.
-- The API is described at the top of `anima_generator/server.py` (`/api/v1/...`).
+- The API is described at the top of `ensemble/server.py` (`/api/v1/...`).
 
 ## Library use
 
 ```python
-from anima_generator.engine import Engine
-from anima_generator.settings import load_settings, populate, resolve_names
-from anima_generator.workflow import load_workflow
+from ensemble.engine import Engine
+from ensemble.settings import load_settings, populate, resolve_names
+from ensemble.workflow import load_workflow
 
 engine = Engine("~/ComfyUI")   # keep one alive: models stay loaded between generations
 engine.start()
@@ -333,7 +333,7 @@ wf2 = populate(load_workflow(settings.img2img_workflow or "img2img-api.json"), s
 upscaled = engine.generate(wf2, images={"base.png": img}).images[0]
 ```
 
-## How it works (`anima_generator/engine.py`)
+## How it works (`ensemble/engine.py`)
 
 - **Startup** mirrors the relevant parts of ComfyUI's `main.py`: cudaMallocAsync allocator
   env, DynamicVRAM (comfy-aimdo), `extra_model_paths.yaml`, the default RAM-pressure cache
@@ -344,7 +344,7 @@ upscaled = engine.generate(wf2, images={"base.png": img}).images[0]
   plus `node_replace_manager` and `send_progress_text`, which core nodes reach through
   `PromptServer.instance`. Executor events are forwarded to the `progress` callback.
 - **Images come back in memory**: `SaveImage`/`PreviewImage` nodes are swapped for an
-  internal `AnimaCaptureImage` output node that returns the tensors. Nothing is written to
+  internal `EnsembleCaptureImage` output node that returns the tensors. Nothing is written to
   ComfyUI's output dir. That node is always re-run, so an identical repeat prompt returns
   instantly from cache and still yields the image.
 - **Validation**: node replacements are applied, then `execution.validate_prompt` runs (as in
