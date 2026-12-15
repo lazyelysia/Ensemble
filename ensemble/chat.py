@@ -480,6 +480,7 @@ class Chat:
     next_id: int = 1                # message ids are never reused, so logs and summaries can name them
     context: int = 0                # tokens in the last context sent + its reply (the context meter)
     calib: float = 1.0              # text tokens seen / estimated, from the last reply (chat_session)
+    memory_through: str = ""         # the last message memory was updated from (by number: ids aren't reused)
 
     def add(self, role: str, content: str, **kw: Any) -> Message:
         if role not in ("user", "assistant"):
@@ -498,6 +499,7 @@ class Chat:
         return {"version": FORMAT_VERSION, "id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated, "next_id": self.next_id,
                 "context": {"tokens": self.context, "calib": round(self.calib, 4)},
+                "memory": {"through": self.memory_through},
                 "messages": [m.to_json() for m in self.messages],
                 "summaries": [s.to_json() for s in self.summaries]}
 
@@ -512,6 +514,7 @@ class Chat:
                    updated=str(d.get("updated") or ""), messages=messages,
                    summaries=[Summary.from_json(s) for s in d.get("summaries") or []],
                    context=int(ctx.get("tokens") or 0), calib=float(ctx.get("calib") or 1.0),
+                   memory_through=str((d.get("memory") if isinstance(d.get("memory"), dict) else {}).get("through") or ""),
                    next_id=max([int(d.get("next_id") or 1)] + [n + 1 for n in used]))
 
 
@@ -723,7 +726,14 @@ class ChatStore:
         """Append one applied (or undone, or rejected) batch of memory changes."""
         with self._lock:
             path = self.chat_dir(cid, chat_id) / MEMORY_LOG
+            torn = False
+            if path.is_file() and path.stat().st_size:
+                with open(path, "rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    torn = f.read(1) != b"\n"
             with open(path, "a", encoding="utf-8") as f:
+                if torn:                       # a crash mid-write: don't glue this entry onto it
+                    f.write("\n")
                 f.write(json.dumps({"ts": now_iso(), **entry}, ensure_ascii=False) + "\n")
 
     def memory_log(self, cid: str, chat_id: str) -> List[dict]:

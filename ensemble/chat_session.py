@@ -22,6 +22,12 @@ transcript before the next send. Every model-written summary, merge and caption 
 (``problems``): a refusal, a disclaimer or a too-short text is rejected, the old text (or the
 messages, word for word) stays, and a notice says so.
 
+**Memory** (``chat_memory``): after a summary (when ``auto_memory`` is on), on idle or close (the
+service) and on demand, the messages since the last update go to two JSON-schema requests: which
+remembered facts they make outdated, then what's new. What they propose is checked and applied in code as logged ops, never as a rewrite of the
+file: adding is free, changing or removing a line needs a new message as the reason, Pinned lines
+are never touched, and every change can be undone.
+
 The summariser sees each line under its speaker's **name** and is told a line's "I" is its
 speaker: with ``user:``/``assistant:`` labels a small model gave one speaker's acts to the other.
 
@@ -35,6 +41,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import math
 import re
 import threading
@@ -43,6 +50,7 @@ from pathlib import Path
 from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import characters
+from . import chat_memory as CM
 from .characters import Character
 from .chat import (Chat, ChatConfig, ChatResult, ChatSettings, ChatStore, ChatStream, Memory, Message,
                    OllamaClient, OllamaError, Summary, encode_image, fill, now_iso)
@@ -61,8 +69,8 @@ EARLIER_CHUNKS = 3            # earlier chunks given to the summariser as read-o
 SIDE_TEMPERATURE = 0.2        # summaries, merges, captions
 
 # statuses for on_status
-CAPTIONING, SUMMARISING, REBUILDING, MERGING, GENERATING = (
-    "captioning", "summarising", "rebuilding", "merging", "generating")
+CAPTIONING, SUMMARISING, REBUILDING, MERGING, GENERATING, MEMORY = (
+    "captioning", "summarising", "rebuilding", "merging", "generating", "memory")
 
 REFUSAL = [r"\bI can'?t\b", r"\bI cannot\b", r"\bI'?m sorry\b", r"\bas an AI\b", r"\binappropriate\b",
            r"content warning", r"consensual and respectful", r"\bI won'?t\b", r"not able to (help|assist)",
@@ -169,7 +177,7 @@ class Context:
 @dataclass
 class Notice:
     """Something the chat should show quietly: a rejected summary/merge/caption, an overfull context."""
-    kind: str                       # "summary", "merge", "rebuild", "caption", "context"
+    kind: str                       # "summary", "merge", "rebuild", "caption", "context", "memory"
     message: str
     text: str = ""                  # what the model wrote, viewable
     reasons: List[str] = field(default_factory=list)
@@ -184,6 +192,7 @@ class Usage:
     last: int                       # the true size of the last context + reply (Ollama's counts)
     soft: bool                      # above summarise_at: summarise in the background
     hard: bool                      # above summarise_hard: the next send summarises first
+    memory_cut: bool = False        # Remembered is larger than memory_budget: "Condense" hint
 
 
 @dataclass
@@ -387,9 +396,10 @@ class ChatSession:
 
     def usage(self) -> Usage:
         env = self._env(need_model=False)
-        tokens = self.build(env).tokens + env.s.num_predict
+        ctx = self.build(env)
+        tokens = ctx.tokens + env.s.num_predict
         return Usage(tokens, env.num_ctx, self.chat.context, tokens > self.cfg.summarise_at * env.num_ctx,
-                     tokens > self.cfg.summarise_hard * env.num_ctx)
+                     tokens > self.cfg.summarise_hard * env.num_ctx, ctx.memory_cut)
 
     # -------------------------------------------------------------- messages
     def send(self, text: str, images: Sequence[ImageSource] = ()) -> Message:
@@ -596,9 +606,9 @@ class ChatSession:
         names = {"user": env.user_name, "assistant": env.char_name}
         return "\n".join(f"{names.get(m.role, m.role)}: {_one_line(self._with_captions(m, env))}" for m in msgs)
 
-    def _side(self, env: _Env, messages: List[dict], cap: int) -> ChatResult:
+    def _side(self, env: _Env, messages: List[dict], cap: int, **kw) -> ChatResult:
         return self.client.chat(env.model, messages, think=False, keep_alive=self.cfg.keep_alive,
-                                options=env.s.options(self.cfg, temperature=SIDE_TEMPERATURE, num_predict=cap))
+                                options=env.s.options(self.cfg, temperature=SIDE_TEMPERATURE, num_predict=cap), **kw)
 
     def _summarise_chunk(self, env: _Env, msgs: List[Message],
                          earlier: Sequence[Summary]) -> Tuple[Optional[Summary], Optional[Notice]]:
@@ -679,6 +689,8 @@ class ChatSession:
             self.chat.summaries.append(summary)
             added.append(summary)
             self._save()
+        if added and env.s.auto_memory:
+            self.update_memory(through=added[-1].through, on_status=on_status)
         self._merge_if_needed(env, on_status)
         return added
 
@@ -773,3 +785,165 @@ class ChatSession:
             return s, [notice]
         new.from_id, new.through = s.from_id, s.through   # keep the range, so later chunks stay contiguous
         return new, []
+
+    # -------------------------------------------------------------- memory
+    def memory(self) -> Memory:
+        return self.store.memory(self.cid, self.chat.id)
+
+    def set_memory(self, pinned: Sequence[str], remembered: Sequence[str]) -> Memory:
+        """The user's own edits to either list. Not logged: the log is the model's changes and
+        their undos (an undo whose line the user edited since is greyed out)."""
+        mem = Memory([x for x in map(CM.line_of, pinned) if x], [x for x in map(CM.line_of, remembered) if x])
+        self.store.save_memory(self.cid, self.chat.id, mem)
+        return mem
+
+    def memory_pending(self, through: Optional[str] = None) -> List[Message]:
+        """Messages memory hasn't been updated from yet (up to ``through``)."""
+        done, limit = num(self.chat.memory_through), num(through) if through else math.inf
+        return [m for m in self.chat.messages if done < num(m.id) <= limit]
+
+    def update_memory(self, through: Optional[str] = None,
+                      on_status: Optional[Callable[[str], None]] = None) -> int:
+        """Add what the new messages say to this chat's memory: checked, applied and logged.
+        Runs after a summary (``auto_memory``); the service also runs it when the chat goes idle or
+        is closed, and "Update memory" runs it by hand. Returns how many changes were applied."""
+        pending = self.memory_pending(through)
+        if not pending:
+            return 0
+        env = self._env()
+        applied = 0
+        while pending:
+            batch, size = [], 0
+            for m in pending:
+                batch.append(m)
+                size += self._message_tokens(m, env)
+                if len(batch) >= CM.MEMORY_MAX_MESSAGES or size >= CM.MEMORY_MAX_TOKENS:
+                    break
+            if on_status:
+                on_status(MEMORY)
+            if any(not ref.caption for m in batch for ref in m.images):
+                self.caption_pending()
+            applied += self._memory_batch(env, batch)
+            self.chat.memory_through = batch[-1].id
+            self._save()
+            pending = pending[len(batch):]
+        return applied
+
+    def _ask_json(self, env: _Env, prompt: str, schema: dict, parse: Callable[[str], Optional[dict]],
+                  cap: int) -> Tuple[Optional[dict], List[str], str]:
+        """A JSON-schema request, checked for refusals; one retry. (data or None, problems, raw text)."""
+        text, data, bad = "", None, []
+        for _ in range(2):
+            text = self._side(env, [{"role": "user", "content": prompt}], cap, format=schema).text
+            data = parse(text)
+            bad = CM.refused(data, problems)
+            if not bad:
+                return data, [], text
+        return None, bad, text
+
+    def _memory_batch(self, env: _Env, msgs: List[Message]) -> int:
+        """One batch: the outdated request (if there's anything remembered), then the add request,
+        both on the memory as it was; checked together and applied as one logged change."""
+        mem = self.memory()
+        names = {"user": env.user_name, "assistant": env.char_name}
+        lines = "\n".join(CM.MESSAGE_LINE.format(id=m.id, name=names.get(m.role, m.role),
+                                                 text=_one_line(self._with_captions(m, env))) for m in msgs)
+        facts = [env.fill(x) for x in mem.remembered]
+        frm, thr = msgs[0].id, msgs[-1].id
+        data: dict = {"add": [], "update": [], "remove": []}
+        failed: List[Tuple[str, List[str], str]] = []
+        if facts:
+            got, bad, text = self._ask_json(
+                env, CM.OUTDATED_PROMPT.format(user=env.user_name, char=env.char_name, messages=lines,
+                                               remembered="\n".join(f"{i}. {x}" for i, x in enumerate(facts, 1))),
+                CM.OUTDATED_SCHEMA, lambda t: CM.parse_outdated(t, facts), CM.MEMORY_TOKENS)
+            if got is None:
+                failed.append(("outdated", bad, text))
+            else:
+                data.update(got)
+        known = [env.fill(x) for x in mem.pinned] + facts
+        got, bad, text = self._ask_json(
+            env, CM.ADD_PROMPT.format(user=env.user_name, char=env.char_name, messages=lines,
+                                      remembered="\n".join(f"- {x}" for x in known) or "(nothing yet)"),
+            CM.ADD_SCHEMA, CM.parse_add, CM.MEMORY_TOKENS)
+        if got is None:
+            failed.append(("add", bad, text))
+        else:
+            data.update(got)
+        for step, bad, text in failed:
+            self.store.log_memory(self.cid, self.chat.id, {"kind": "failed", "step": step, "from": frm,
+                                                           "through": thr, "reasons": bad, "text": text})
+            self._notices.append(Notice("memory", f"Memory update refused for messages {frm}–{thr}",
+                                        text, bad, frm, thr))
+        batch = CM.check(data, mem, {m.id for m in msgs}, env.fill, problems, explicit_kinds,
+                         (env.user_name, env.char_name))
+        ops: List[dict] = []
+        if batch.ops:
+            mem.remembered, ops = CM.apply_ops(mem.remembered, batch.ops)
+            self.store.save_memory(self.cid, self.chat.id, mem)
+        if ops or batch.rejected:
+            self.store.log_memory(self.cid, self.chat.id, {"kind": "auto", "from": frm, "through": thr,
+                                                           "ops": ops, "rejected": batch.rejected})
+        if ops:
+            self._notices.append(Notice("memory", f"Memory updated ({len(ops)})", "",
+                                        [f"{r['op']} rejected: {r['reason']}" for r in batch.rejected], frm, thr))
+        return len(ops)
+
+    def memory_history(self) -> List[CM.HistoryItem]:
+        """The change log, newest first, with what can be undone (and why not)."""
+        return CM.history(self.store.memory_log(self.cid, self.chat.id), self.memory().remembered)
+
+    def undo_memory(self, n: int) -> Memory:
+        """Undo log entry ``n`` (an undo's undo is a redo). Logged too. ValueError if it can't."""
+        mem = self.memory()
+        item = next((h for h in CM.history(self.store.memory_log(self.cid, self.chat.id), mem.remembered)
+                     if h.n == n), None)
+        if item is None:
+            raise LookupError(f"no memory change {n}")
+        if not item.can_undo:
+            raise ValueError(item.reason)
+        mem.remembered, ops = CM.apply_ops(mem.remembered, CM.invert(item.entry["ops"]))
+        self.store.save_memory(self.cid, self.chat.id, mem)
+        self.store.log_memory(self.cid, self.chat.id, {"kind": "undo", "of": n, "ops": ops})
+        return mem
+
+    def condense_memory(self) -> CM.Condensed:
+        """Ask the model to merge duplicates in Remembered ("Condense memory", the user's request
+        only). Nothing changes until ``apply_condense``; ``problems`` says if the result fails the
+        checks (refusal, explicit words or names lost, much shorter)."""
+        env = self._env()
+        before = list(self.memory().remembered)
+        if not before:
+            return CM.Condensed([], [])
+        filled = [env.fill(x) for x in before]
+        prompt = CM.CONDENSE_PROMPT.format(user=env.user_name, char=env.char_name,
+                                           remembered="\n".join(f"- {x}" for x in filled))
+        text, after, bad = "", [], []
+        for _ in range(2):
+            text = self._side(env, [{"role": "user", "content": prompt}], CM.CONDENSE_TOKENS,
+                              format=CM.CONDENSE_SCHEMA).text
+            try:
+                lines = json.loads(text)["lines"]
+                after = CM.unique(x for x in lines if isinstance(x, str))
+            except (TypeError, ValueError, KeyError):
+                after, bad = [], ["not the JSON asked for"]
+                continue
+            bad = CM.condense_problems(filled, after, problems, _names_in)
+            if not bad:
+                break
+        return CM.Condensed(before, after, bad, text)
+
+    def apply_condense(self, c: CM.Condensed, force: bool = False) -> Memory:
+        """Put the condensed lines in place of Remembered, as one logged (undoable) change.
+        ``force``: even if it failed the checks (the user looked at it and wants it)."""
+        if c.problems and not force:
+            raise ValueError("; ".join(c.problems))
+        mem = self.memory()
+        if mem.remembered != c.before:
+            raise ValueError("The memory changed since it was condensed")
+        if c.before == c.after:
+            return mem
+        mem.remembered, ops = CM.apply_ops(mem.remembered, CM.condense_ops(c.before, c.after))
+        self.store.save_memory(self.cid, self.chat.id, mem)
+        self.store.log_memory(self.cid, self.chat.id, {"kind": "condense", "ops": ops})
+        return mem
