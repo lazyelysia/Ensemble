@@ -16,7 +16,7 @@ import dataclasses
 import html
 import zlib
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 from PySide6.QtCore import QModelIndex, QRectF, QSize, QSortFilterProxyModel, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QFont, QGuiApplication, QImageReader, QKeySequence, QLinearGradient,
@@ -693,7 +693,7 @@ class CharactersPage(QWidget):
     def new_character(self, prefill: Optional[Character] = None, cover_from: Optional[str] = None) -> None:
         base = prefill or Character(id="", name="")
         dlg = CharacterDialog(self, base, self.lora_names, self.current_image, cover_from=cover_from, new=True,
-                              chats=self.chats)
+                              chats=self.chats, characters=self.all())
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
@@ -704,7 +704,7 @@ class CharactersPage(QWidget):
         if c is None:
             return
         dlg = CharacterDialog(self, c, self.lora_names, self.current_image, add_outfit=add_outfit,
-                              chats=self.chats, show_chat=chat)
+                              chats=self.chats, show_chat=chat, characters=self.all())
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
@@ -722,6 +722,7 @@ class CharactersPage(QWidget):
                 old = self.chats.settings(c.id) if self.chats.store().has_settings(c.id) else None
                 if ed.touched() or (old is not None and old.name != c.name):
                     self.chats.save_settings(c.id, dataclasses.replace(ed.result(), name=c.name))
+                    self.changed.emit()   # after the character's own event: an open chat shows the new settings
             except (OSError, ValueError, LookupError) as e:
                 QMessageBox.warning(self, "Save chat settings", f"Couldn't save {c.name}'s chat settings:\n{e}")
         self.status.emit(f"Saved {c.name} to {c.path}")
@@ -826,7 +827,8 @@ class CharactersPage(QWidget):
 class CharacterDialog(QDialog):
     def __init__(self, parent: QWidget, char: Character, lora_names: List[str],
                  current_image: Callable[[], Optional[str]], cover_from: Optional[str] = None,
-                 new: bool = False, add_outfit: bool = False, chats=None, show_chat: bool = False) -> None:
+                 new: bool = False, add_outfit: bool = False, chats=None, show_chat: bool = False,
+                 characters: Sequence[Character] = ()) -> None:
         super().__init__(parent)
         self.char = char
         self.current_image = current_image
@@ -902,7 +904,8 @@ class CharacterDialog(QDialog):
             except (OSError, ValueError, LookupError):
                 cs = None
             from .chat import ChatSettings
-            self.chat_editor = ChatSettingsEditor(cs or ChatSettings(name=char.name), chats.config(), char.id)
+            self.chat_editor = ChatSettingsEditor(cs or ChatSettings(name=char.name), chats.config(), char.id,
+                                                  characters)
             v.addWidget(self.chat_editor)
         v.addStretch(1)
 

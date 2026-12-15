@@ -7,7 +7,8 @@ What is sent for a reply, in order (``build``):
 
 1. ``system``: the system prompt (placeholders filled), plus the character's description and notes;
 2. ``system``: "This is you, <name>." with the cover, kept byte-identical between turns so Ollama's
-   cache keeps it (encoding an image costs 12-18 s the first time);
+   cache keeps it (encoding an image costs 12-18 s the first time); when the user chats as another
+   character (``persona``), "This is <name>, who you're talking to." with that one's cover too;
 3. ``system``: this chat's memory, Pinned first, then the newest Remembered lines that fit
    ``memory_budget``;
 4. ``system``: every summary chunk, in order;
@@ -204,6 +205,7 @@ class _Env:
     user_name: str
     model: str
     num_ctx: int
+    persona: Optional[Character] = None   # the character the user chats as, if any
     vision: bool = True             # the model takes images; if not, they go as captions, covers not at all
 
     def fill(self, text: str) -> str:
@@ -240,7 +242,7 @@ class ChatSession:
         self._lock = threading.Lock()
         self._stream: Optional[ChatStream] = None
         self._cancelled = False
-        self._cover: Optional[Tuple[tuple, str]] = None
+        self._covers: dict = {}   # path -> (stat key, base64): each cover stays byte-identical
         self._sizes: dict = {}
 
     @classmethod
@@ -254,7 +256,20 @@ class ChatSession:
 
     # -------------------------------------------------------------- who is who
     def character(self) -> Optional[Character]:
-        path = self.store.folder / self.cid / characters.FILE
+        return self._load_character(self.cid)
+
+    def persona(self, s: ChatSettings) -> Optional[Character]:
+        """The character the user chats as (``s.persona``), or None: not set, the chat's own
+        character, or gone (the chat then uses the user's own name)."""
+        pid = s.persona
+        if not pid or pid == self.cid:
+            return None
+        return self._load_character(pid)
+
+    def _load_character(self, cid: str) -> Optional[Character]:
+        if not cid or cid != Path(cid).name or cid.startswith("."):   # ids come from files: no paths
+            return None
+        path = self.store.folder / cid / characters.FILE
         try:
             return characters.load(path) if path.is_file() else None
         except (OSError, ValueError):
@@ -267,11 +282,13 @@ class ChatSession:
         if need_model and not model:
             raise OllamaError("No chat model is set",
                               "Pick a model in the character's chat settings, or set [CHAT] default_model")
+        persona = self.persona(s)
+        user = (persona.name if persona else "") or s.resolved_user(self.cfg)
         # Asking Ollama is a request: estimates (need_model=False, maybe on the GUI thread) only
         # use what an earlier send found out.
         vision = (sees_images(self.client, model) if need_model and model else _VISION.get(model, True))
-        return _Env(s, char, (char.name if char else "") or s.name or self.cid, s.resolved_user(self.cfg),
-                    model, s.num_ctx or self.cfg.num_ctx, vision)
+        return _Env(s, char, (char.name if char else "") or s.name or self.cid, user,
+                    model, s.num_ctx or self.cfg.num_ctx, persona, vision)
 
     def _save(self) -> None:
         self.store.save(self.cid, self.chat)
@@ -360,11 +377,19 @@ class ChatSession:
             about = "\n\n".join(x.strip() for x in (char.description, char.notes) if x and x.strip())
             if about:
                 system = f"{system}\n\nAbout {env.char_name}:\n{env.fill(about)}".strip()
+        if env.persona:
+            about = "\n\n".join(x.strip() for x in (env.persona.description, env.persona.notes) if x and x.strip())
+            if about:
+                system = f"{system}\n\nAbout {env.user_name}, who you're talking to:\n{env.fill(about)}".strip()
         if system:
             parts.append(Part("system", system))
-        cover = char.cover_path() if (s.show_cover and env.vision and char) else None
+        show = s.show_cover and env.vision
+        cover = char.cover_path() if (show and char) else None
         if cover:
             parts.append(Part("system", f"This is you, {env.char_name}.", cover=cover))
+        their = env.persona.cover_path() if (show and env.persona) else None
+        if their:
+            parts.append(Part("system", f"This is {env.user_name}, who you're talking to.", cover=their))
         memory, cut = self.memory_text(env)
         if memory:
             parts.append(Part("system", memory))
@@ -388,19 +413,21 @@ class ChatSession:
         return Context(parts, sum(self._part_tokens(p) for p in parts), cut, sum(p.image_tokens for p in parts))
 
     def _cover_b64(self, path: Path) -> str:
-        """The cover, downscaled to image_size, as base64; cached so it stays byte-identical."""
+        """A cover, downscaled to image_size, as base64; cached so it stays byte-identical."""
         st = path.stat()
-        key = (str(path), st.st_mtime_ns, st.st_size, self.cfg.image_size)
-        if self._cover and self._cover[0] == key:
-            return self._cover[1]
+        key = (st.st_mtime_ns, st.st_size, self.cfg.image_size)
+        hit = self._covers.get(str(path))
+        if hit and hit[0] == key:
+            return hit[1]
         from PIL import Image
         with Image.open(path) as im:
             im = im.convert("RGB")
             im.thumbnail((self.cfg.image_size, self.cfg.image_size), Image.Resampling.LANCZOS)
             buf = io.BytesIO()
             im.save(buf, format="JPEG", quality=90)
-        self._cover = (key, base64.b64encode(buf.getvalue()).decode("ascii"))
-        return self._cover[1]
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        self._covers[str(path)] = (key, b64)
+        return b64
 
     def encode(self, ctx: Context) -> List[dict]:
         out = []

@@ -99,6 +99,7 @@ class ChatSettings:
     system_prompt: str = ""
     greeting: str = ""              # first assistant message of each new chat
     user_name: str = ""
+    persona: str = ""               # another character's id: chat as them ({{user}} is their name)
     include_description: bool = True
     show_cover: bool = True
     auto_memory: bool = True

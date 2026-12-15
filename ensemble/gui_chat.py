@@ -30,9 +30,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from PySide6.QtCore import QBuffer, QByteArray, QObject, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QObject, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont, QFontMetrics, QGuiApplication, QImage,
-                           QImageReader, QIntValidator, QPainter, QPainterPath, QPen, QPixmap)
+                           QIcon, QImageReader, QIntValidator, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
                                QLineEdit, QMenu, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
                                QStackedWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget)
@@ -604,7 +604,7 @@ class MessageRow(Row):
 
     def __init__(self, m: Message, speaker: str, images: Sequence[Tuple[Path, str]], *, last_reply: bool = False,
                  can_regenerate: bool = False, editing: bool = False, later: int = 0, stream: bool = False,
-                 pending: bool = False) -> None:
+                 pending: bool = False, you: str = "") -> None:
         super().__init__()
         self.mid = m.id
         self.mine = m.role == "user"
@@ -662,12 +662,15 @@ class MessageRow(Row):
             if pending:
                 self.meta.setText("Waits for the model to finish, then sends")
             elif not stream:
-                bits = ["You" if self.mine else speaker, fmt_time(m.ts)]
+                # chatting as another character: their name, marked as you, so it's clear who's who
+                bits = [(f"{you} (you)" if you else "You") if self.mine else speaker, fmt_time(m.ts)]
                 if m.images:
                     bits.append(plural(len(m.images), "image"))
                 self.meta.setText(" · ".join(b for b in bits if b))
                 if m.model:
                     self.meta.setToolTip(f"{m.model} · {m.tokens} tokens" if m.tokens else m.model)
+                elif self.mine and you:
+                    self.meta.setToolTip(f"You, chatting as {you} (Chat settings › Chat as)")
             if not stream and not pending:
                 for name, tip, act in (("copy", "Copy", "copy"),
                                        ("edit", "Edit and resend" if self.mine else "Edit", "edit"),
@@ -1056,6 +1059,11 @@ class ChatPage(QWidget):
         except (OSError, ValueError, LookupError):
             return ChatSettings()
 
+    def _persona(self, cid: Optional[str]) -> Optional[Character]:
+        """The character the user chats as with ``cid``, if set and still there."""
+        pid = self._settings(cid).persona if cid else ""
+        return self.characters().get(pid) if pid and pid != cid else None
+
     def _reqs(self, key: Optional[Key] = None) -> List[Tuple[Any, bool]]:
         key = key or self.key
         return [(r, run) for r, run in self.chats.requests() if r.key == key and not r.cancelled]
@@ -1076,6 +1084,10 @@ class ChatPage(QWidget):
                 self.chats.load(*self.key)
             except (LookupError, OSError, ValueError):
                 self._close_view()
+        if self.key and self.chat is not None:   # its settings may have changed (model, Chat as...)
+            self._update_header()
+            self._update_meter()
+            self._render()
         self._show_right()
 
     def _fill_characters(self) -> None:
@@ -1395,8 +1407,12 @@ class ChatPage(QWidget):
         self.head_title.setText(self.chat.title or "New chat")
         model = s.resolved_model(cfg) or "no model set"
         bits = [self._name(cid) + ("" if cid in self.characters() else " (deleted)"), model]
-        if s.show_cover and cid in self.characters() and self.characters()[cid].cover_path():
-            bits.append("sees the cover")
+        persona = self._persona(cid)
+        covers = [c for c in (self.characters().get(cid), persona) if c is not None and c.cover_path()]
+        if s.show_cover and covers:
+            bits.append("sees the covers" if len(covers) > 1 else "sees the cover")
+        if persona is not None:
+            bits.append(f"you're {persona.name}")
         self.head_sub.setText(" · ".join(bits))
         try:
             mem = self.chats.memory(*self.key)
@@ -1432,6 +1448,7 @@ class ChatPage(QWidget):
         stick = scroll_end or bar.value() >= bar.maximum() - 80
         cid = self.cid
         name = self._name(cid)
+        you = p.name if (p := self._persona(cid)) is not None else ""
         st = self.streams.get(key)
         reqs = self._reqs()
         running = next((r for r, run in reqs if run), None)
@@ -1484,9 +1501,9 @@ class ChatPage(QWidget):
             later = len(chat.messages) - index[m.id] - 1
             images = tuple((r.file, r.caption) for r in m.images)
             sig = (m.role, m.content, images, m.ts, m.model, m.id == last_reply, can_regen, editing,
-                   later if editing else 0, name)
+                   later if editing else 0, name, you)
             items.append((("msg", m.id), sig, lambda m=m, e=editing, lt=later: self._make_message(
-                m, name, last_reply=m.id == last_reply, can_regenerate=can_regen, editing=e, later=lt)))
+                m, name, last_reply=m.id == last_reply, can_regenerate=can_regen, editing=e, later=lt, you=you)))
             extras(i)
         for r, run in reqs:
             if not run and r.kind == REPLY and (r.text or r.images):
@@ -2581,14 +2598,16 @@ def toggle_row(title: str, hint: str, switch: Switch) -> QHBoxLayout:
 
 class ChatSettingsEditor(QFrame):
     """The character editor's Chat section: ``chat/settings.toml``'s model, system prompt,
-    greeting, switches and the advanced model options. ``result()`` is the edited settings;
-    ``touched()`` says whether anything changed."""
+    greeting, who the user chats as, switches and the advanced model options. ``result()`` is the
+    edited settings; ``touched()`` says whether anything changed. ``characters`` are the ones the
+    user can chat as (this one is left out)."""
 
-    def __init__(self, s: ChatSettings, cfg: ChatConfig, cid: str = "") -> None:
+    def __init__(self, s: ChatSettings, cfg: ChatConfig, cid: str = "", characters: Sequence[Character] = ()) -> None:
         super().__init__()
         self.setObjectName("card")
         self._initial = s
         self.cfg = cfg
+        self.cid = cid
         self.models: Dict[str, ModelInfo] = {}
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 16, 16, 16)
@@ -2622,6 +2641,25 @@ class ChatSettingsEditor(QFrame):
         self.greeting.setPlaceholderText("Optional, e.g. Hey {{user}}. Long night?")
         v.addWidget(field("Greeting, the first message of each new chat (optional)", self.greeting))
 
+        # who the user is in these chats: themselves, or another character
+        self.persona = QComboBox()
+        self.persona.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.persona.setIconSize(QSize(20, 20))
+        self.persona.addItem("Yourself", "")
+        self._personas = {c.id for c in characters if c.id and c.id != cid}
+        for c in sorted(characters, key=lambda c: c.name.lower()):
+            if c.id in self._personas:
+                self.persona.addItem(QIcon(avatar(c.id, c.name, c.cover_path(), 20, 20, 4)), c.name, c.id)
+        if s.persona and self.persona.findData(s.persona) < 0:
+            self.persona.addItem(f"{s.persona} (not found: chats use your own name)", s.persona)
+        self.persona.setCurrentIndex(max(0, self.persona.findData(s.persona)))
+        self.persona_hint = label("", 12, "muted", wrap=True)
+        pv = QVBoxLayout()
+        pv.setSpacing(6)
+        pv.addWidget(field("Chat as", self.persona))
+        pv.addWidget(self.persona_hint)
+        v.addLayout(pv)
+
         self.include = Switch()
         self.include.setChecked(s.include_description)
         self.cover = Switch()
@@ -2632,7 +2670,7 @@ class ChatSettingsEditor(QFrame):
         v.addLayout(toggle_row("Include description and notes", "Adds character.toml's description and notes to "
                                "what the model reads", self.include))
         v.addLayout(toggle_row("Sees the cover", "Sent once at the start of the context, so it's never summarised "
-                               "away", self.cover))
+                               "away. The Chat as character's cover goes too", self.cover))
         v.addLayout(toggle_row("Update memory automatically", "Each chat's memory panel can still undo any change",
                                self.auto))
 
@@ -2649,6 +2687,8 @@ class ChatSettingsEditor(QFrame):
         self.user = QLineEdit(s.user_name)
         self.user.setPlaceholderText(f"{cfg.user_name} (from Settings)")
         av.addWidget(field("Your name in these chats ({{user}})", self.user))
+        self.persona.currentIndexChanged.connect(lambda _i: self._persona_changed())
+        self._persona_changed()
         g = QHBoxLayout()
         g.setSpacing(12)
         self.ctx = _num_edit(str(cfg.num_ctx), s.num_ctx)
@@ -2684,6 +2724,25 @@ class ChatSettingsEditor(QFrame):
                 or s.think or s.user_name or s.num_predict != 512:
             adv_btn.setChecked(True)
         v.addWidget(self.advanced)
+
+    def _persona_changed(self) -> None:
+        pid = self.persona.currentData() or ""
+        known = pid in self._personas
+        name = self.persona.currentText()
+        char = self._initial.name or "the character"
+        if not pid:
+            self.persona_hint.setText("You chat as yourself: {{user}} is your name (under Advanced, or from "
+                                      "Settings).")
+        elif known:
+            self.persona_hint.setText(f"You chat as {name}: {{{{user}}}} is {name}, and {name}'s description, "
+                                      f"notes and cover (if it sees covers) are added to what the model reads, so "
+                                      f"{char} knows who you are. Your messages are labelled {name} (you).")
+        else:
+            self.persona_hint.setText("That character is gone, so these chats use your own name. Pick another, "
+                                      "or Yourself.")
+        self.user.setEnabled(not known)
+        self.user.setPlaceholderText(f"{name} (you chat as them)" if known else
+                                     f"{self.cfg.user_name} (from Settings)")
 
     def _fill_models(self, models: List[ModelInfo]) -> None:
         cur = self.model.currentData() if self.model.count() else self._initial.model
@@ -2725,6 +2784,7 @@ class ChatSettingsEditor(QFrame):
         return dataclasses.replace(
             self._initial, model=self.model.currentData() or "", system_prompt=self.prompt.toPlainText().strip(),
             greeting=self.greeting.text().strip(), user_name=self.user.text().strip(),
+            persona=self.persona.currentData() or "",
             include_description=self.include.isChecked(), show_cover=self.cover.isChecked(),
             auto_memory=self.auto.isChecked(), num_ctx=_num(self.ctx, int), num_gpu=_num(self.gpu, int),
             num_predict=predict if predict else 512, think=self.think.isChecked(),
