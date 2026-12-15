@@ -154,18 +154,28 @@ def _coerce(key: str, value: Any) -> Any:
     return value
 
 
+def settings_from_dict(data: Dict[str, Any], where: str = "") -> ChatSettings:
+    """Chat settings from a dict (TOML, or JSON from the phone, where null unsets an optional key).
+    Unknown keys are ignored; a bad value raises ValueError naming the key."""
+    values = {}
+    for key, value in data.items():
+        if key not in _SETTING_TYPES:
+            continue
+        if value is None and "Optional" in _SETTING_TYPES[key]:
+            values[key] = None
+            continue
+        try:
+            values[key] = _coerce(key, value)
+        except ValueError as e:
+            raise ValueError(f"{where}{key}: {e}") from None
+    return ChatSettings(**values)
+
+
 def load_settings(path: Path) -> ChatSettings:
     """Read a chat ``settings.toml``. Unknown keys are ignored; a bad value raises ValueError."""
     with open(path, "rb") as f:
         data = tomllib.load(f)
-    values = {}
-    for key, value in data.items():
-        if key in _SETTING_TYPES:
-            try:
-                values[key] = _coerce(key, value)
-            except ValueError as e:
-                raise ValueError(f"{path}: {key}: {e}") from None
-    return ChatSettings(**values)
+    return settings_from_dict(data, f"{path}: ")
 
 
 def format_settings(s: ChatSettings) -> str:
@@ -385,6 +395,38 @@ class OllamaClient:
         if "error" in final:
             raise _error(str(final["error"]), model)
         return ChatResult.from_final(final, (final.get("message") or {}).get("content") or "")
+
+
+@dataclass
+class ModelInfo:
+    name: str
+    size: int = 0
+    caps: List[str] = field(default_factory=list)
+
+    def text(self) -> str:
+        parts = [self.name]
+        if self.size:
+            parts.append(f"{self.size / 1e9:.1f} GB")
+        if self.caps:
+            parts.append(", ".join(self.caps))
+        return " · ".join(parts)
+
+
+def fetch_models(url: str) -> List[ModelInfo]:
+    """Ollama's pulled models, with their capabilities (one ``/api/show`` each)."""
+    client = OllamaClient(url, timeout=3.0, read_timeout=15.0)
+    out = []
+    for t in client.tags():
+        name = str(t.get("name") or t.get("model") or "")
+        if not name:
+            continue
+        caps: List[str] = []
+        try:
+            caps = [c for c in client.show(name).get("capabilities") or [] if c != "completion"]
+        except OllamaError:
+            pass
+        out.append(ModelInfo(name, int(t.get("size") or 0), caps))
+    return sorted(out, key=lambda m: m.name)
 
 
 def encode_image(path: Path) -> str:

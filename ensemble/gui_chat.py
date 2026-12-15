@@ -25,7 +25,6 @@ import html
 import re
 import threading
 from dataclasses import dataclass
-from dataclasses import field as dc_field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
@@ -40,8 +39,8 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QHB
 from . import chat_memory as CM
 from . import theme
 from .characters import Character
-from .chat import (CHATS_DIR, ChatConfig, ChatSettings, Message, OllamaClient, OllamaError,
-                   Summary)
+from .chat import (CHATS_DIR, ChatConfig, ChatSettings, Message, ModelInfo, OllamaClient, OllamaError,
+                   Summary, fetch_models)
 from .chat_service import CONDENSE, CONTINUE, MEMORY, REBUILD, REGENERATE, REPLY, REPLY_KINDS, SUMMARISE, ChatBusy
 from .chat_session import CHARS_PER_TOKEN, Notice, Usage, num
 from .gui_characters import draw_cover, load_cover, placeholder_cover
@@ -92,38 +91,6 @@ class _Call(QObject):
 
 def run_async(parent: QObject, fn: Callable[[], Any], callback: Callable[[Any, Optional[Exception]], None]) -> None:
     _Call(fn, callback, parent)
-
-
-@dataclass
-class ModelInfo:
-    name: str
-    size: int = 0
-    caps: List[str] = dc_field(default_factory=list)
-
-    def text(self) -> str:
-        parts = [self.name]
-        if self.size:
-            parts.append(f"{self.size / 1e9:.1f} GB")
-        if self.caps:
-            parts.append(", ".join(self.caps))
-        return " · ".join(parts)
-
-
-def fetch_models(url: str) -> List[ModelInfo]:
-    """Ollama's pulled models, with their capabilities (one ``/api/show`` each)."""
-    client = OllamaClient(url, timeout=3.0, read_timeout=15.0)
-    out = []
-    for t in client.tags():
-        name = str(t.get("name") or t.get("model") or "")
-        if not name:
-            continue
-        caps: List[str] = []
-        try:
-            caps = [c for c in client.show(name).get("capabilities") or [] if c != "completion"]
-        except OllamaError:
-            pass
-        out.append(ModelInfo(name, int(t.get("size") or 0), caps))
-    return sorted(out, key=lambda m: m.name)
 
 
 _AVATARS: Dict[tuple, QPixmap] = {}

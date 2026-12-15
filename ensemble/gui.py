@@ -311,7 +311,7 @@ class MainWindow(QMainWindow):
         w.error.connect(self._on_error)
         w.job_finished.connect(lambda m: self.statusBar().showMessage(m, 6000))
         # the phone server, on this window's engine and library (Settings › Phone)
-        self.phone = PhoneHost(self.library, w.runner, self)
+        self.phone = PhoneHost(self.library, w.runner, self, self.chats)
         self.phone.changed.connect(self._update_phone_chip)
         self.phone.paired.connect(lambda name: self.statusBar().showMessage(f"Paired a phone: {name}", 8000))
         self.phone_card = PhoneCard(self.phone)
