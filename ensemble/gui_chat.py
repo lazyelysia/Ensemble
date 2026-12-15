@@ -289,6 +289,17 @@ def _busy_message(parent: QWidget) -> None:
                                                     "or press Stop.")
 
 
+def _invalidate(layout) -> None:
+    """Drop the cached sizes of a layout, its nested layouts and its widgets' layouts, as Qt's own
+    activation does, so a height-for-width asked for before the next layout pass is current."""
+    layout.invalidate()
+    for i in range(layout.count()):
+        item = layout.itemAt(i)
+        sub = item.layout() or (item.widget().layout() if item.widget() is not None else None)
+        if sub is not None:
+            _invalidate(sub)
+
+
 # ====================================================================== small widgets
 class Row(QWidget):
     """A transcript row whose height is exactly what its width needs. Without it, a wrapped label
@@ -302,6 +313,7 @@ class Row(QWidget):
         lay = self.layout()
         if lay is None or self.width() <= 0 or not lay.hasHeightForWidth():
             return   # nothing wraps: its minimum height is right as it is
+        _invalidate(lay)   # layouts cache height-for-width per width: a new text at the same width is stale
         h = lay.totalHeightForWidth(self.width())
         if h > 0 and h != self.maximumHeight():
             self.setFixedHeight(h)
@@ -632,7 +644,18 @@ class MessageRow(Row):
             self.bubble.image_clicked.connect(self.image_clicked)
             if stream:
                 self.bubble.set_text(m.content, caret=True)
-            cv.addWidget(self.bubble, 0, Qt.AlignmentFlag.AlignRight if self.mine else Qt.AlignmentFlag.AlignLeft)
+            # A row with a stretch, not an alignment flag: an aligned widget gets its size-hint width
+            # but the column's height-for-width is worked out at the full width, so a wrapped bubble
+            # narrower than its column was cut off. _fit gives the bubble a fixed width.
+            brow = QHBoxLayout()
+            brow.setContentsMargins(0, 0, 0, 0)
+            brow.setSpacing(0)
+            if self.mine:
+                brow.addStretch(1)
+            brow.addWidget(self.bubble)
+            if not self.mine:
+                brow.addStretch(1)
+            cv.addLayout(brow)
             meta = QHBoxLayout()
             meta.setSpacing(2)
             self.meta = label("", 11, "accent" if stream else "muted")
@@ -703,7 +726,9 @@ class MessageRow(Row):
         if self.editor is not None or self.bubble is None:
             self.col.setFixedWidth(widest)
         else:
-            self.col.setFixedWidth(min(widest, max(self.bubble.natural(), self._meta_min)))
+            w = min(widest, self.bubble.natural())
+            self.bubble.setFixedWidth(w)
+            self.col.setFixedWidth(min(widest, max(w, self._meta_min)))
         self.fit_height()
 
     def resizeEvent(self, e) -> None:
