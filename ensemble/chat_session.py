@@ -3,15 +3,16 @@
 Qt-free and synchronous: ``chat_service.Chats`` runs these calls on its worker thread, one at a
 time, and relays the ``on_token`` / ``on_status`` callbacks and ``take_notices()`` as events.
 
-What is sent for a reply, in order (``build``):
+What is sent for a reply, in order (``build``). The first four are one ``system`` message, since
+some chat templates (Qwen's) refuse a second:
 
-1. ``system``: the system prompt (placeholders filled), plus the character's description and notes;
-2. ``system``: "This is you, <name>." with the cover, kept byte-identical between turns so Ollama's
-   cache keeps it (encoding an image costs 12-18 s the first time); when the user chats as another
-   character (``persona``), "This is <name>, who you're talking to." with that one's cover too;
-3. ``system``: this chat's memory, Pinned first, then the newest Remembered lines that fit
-   ``memory_budget``;
-4. ``system``: every summary chunk, in order;
+1. the system prompt (placeholders filled), plus the character's description and notes (and the
+   persona's, when the user chats as another character);
+2. "The image is you, <name>." with the cover, kept byte-identical between turns so Ollama's
+   cache keeps it (encoding an image costs 12-18 s the first time); with a persona that has a
+   cover too, "The first image is you, <name>. The second image is <name>, who you're talking to.";
+3. this chat's memory, Pinned first, then the newest Remembered lines that fit ``memory_budget``;
+4. every summary chunk, in order;
 5. every message after the last chunk, word for word. Images in the last ``keep_recent`` messages go
    as pixels; older ones as ``[image: <caption>]``.
 
@@ -163,7 +164,7 @@ class Part:
     role: str
     content: str
     images: List[Path] = field(default_factory=list)
-    cover: Optional[Path] = None
+    covers: List[Path] = field(default_factory=list)   # sent before ``images``, kept byte-identical
     image_tokens: int = 0           # what its images cost, from their sizes
 
 
@@ -381,21 +382,26 @@ class ChatSession:
             about = "\n\n".join(x.strip() for x in (env.persona.description, env.persona.notes) if x and x.strip())
             if about:
                 system = f"{system}\n\nAbout {env.user_name}, who you're talking to:\n{env.fill(about)}".strip()
-        if system:
-            parts.append(Part("system", system))
+        # One system message: some chat templates (Qwen's) refuse a second one. The covers ride
+        # on it, and the text says which is which (Ollama puts a message's images before its text).
+        sections = [system] if system else []
         show = s.show_cover and env.vision
-        cover = char.cover_path() if (show and char) else None
-        if cover:
-            parts.append(Part("system", f"This is you, {env.char_name}.", cover=cover))
-        their = env.persona.cover_path() if (show and env.persona) else None
-        if their:
-            parts.append(Part("system", f"This is {env.user_name}, who you're talking to.", cover=their))
+        covers = [(c, who) for c, who in (
+            (char.cover_path() if (show and char) else None, f"you, {env.char_name}"),
+            (env.persona.cover_path() if (show and env.persona) else None,
+             f"{env.user_name}, who you're talking to")) if c]
+        if len(covers) == 1:
+            sections.append(f"The image is {covers[0][1]}.")
+        elif covers:
+            sections.append(f"The first image is {covers[0][1]}. The second image is {covers[1][1]}.")
         memory, cut = self.memory_text(env)
         if memory:
-            parts.append(Part("system", memory))
+            sections.append(memory)
         if self.chat.summaries:
-            parts.append(Part("system", "Earlier in this conversation:\n\n" + "\n\n".join(
-                env.fill(x.text) for x in self.chat.summaries)))
+            sections.append("Earlier in this conversation:\n\n" + "\n\n".join(
+                env.fill(x.text) for x in self.chat.summaries))
+        if sections:
+            parts.append(Part("system", "\n\n".join(sections), covers=[c for c, _ in covers]))
         recent = {m.id for m in self.chat.messages[-self.cfg.keep_recent:]} if self.cfg.keep_recent > 0 else set()
         for m in self.unsummarised():
             if m.id in recent and m.images and env.vision:
@@ -409,7 +415,7 @@ class ChatSession:
             else:
                 parts.append(Part(m.role, self._with_captions(m, env)))
         for p in parts:
-            p.image_tokens = sum(self._image_tokens(x) for x in p.images + ([p.cover] if p.cover else []))
+            p.image_tokens = sum(self._image_tokens(x) for x in p.covers + p.images)
         return Context(parts, sum(self._part_tokens(p) for p in parts), cut, sum(p.image_tokens for p in parts))
 
     def _cover_b64(self, path: Path) -> str:
@@ -433,7 +439,7 @@ class ChatSession:
         out = []
         for p in ctx.parts:
             msg: dict = {"role": p.role, "content": p.content}
-            images = ([self._cover_b64(p.cover)] if p.cover else []) + [encode_image(x) for x in p.images]
+            images = [self._cover_b64(x) for x in p.covers] + [encode_image(x) for x in p.images]
             if images:
                 msg["images"] = images
             out.append(msg)
