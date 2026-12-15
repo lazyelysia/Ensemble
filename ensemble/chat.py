@@ -1,7 +1,7 @@
 """Character chat through a local Ollama model: the client and the chat files.
 
 No Qt and no dependency beyond the standard library (PIL only to store attached images), so
-the GUI, the phone server and the CLI can all use it. ``service.Chats`` (later) is the only
+the GUI, the phone server and the CLI can all use it. ``chat_service.Chats`` is the only
 writer of these files; this module doesn't lock across processes.
 
 Files, beside the character's own (``characters.py``)::

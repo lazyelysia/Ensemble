@@ -1,6 +1,6 @@
 """One chat with a character: what is sent to Ollama for each reply, and keeping it inside the window.
 
-Qt-free and synchronous: ``service.Chats`` (later) runs these calls on its worker thread, one at a
+Qt-free and synchronous: ``chat_service.Chats`` runs these calls on its worker thread, one at a
 time, and relays the ``on_token`` / ``on_status`` callbacks and ``take_notices()`` as events.
 
 What is sent for a reply, in order (``build``):
@@ -214,7 +214,7 @@ ImageSource = Union[Path, str, bytes, Tuple[Union[Path, str, bytes], str]]
 
 # ------------------------------------------------------------------ the session
 class ChatSession:
-    """One chat, loaded. The caller (``service.Chats``) keeps one operation at a time; only
+    """One chat, loaded. The caller (``chat_service.Chats``) keeps one operation at a time; only
     ``cancel()`` may be called from another thread."""
 
     def __init__(self, store: ChatStore, client: OllamaClient, cfg: ChatConfig, cid: str, chat_id: str) -> None:
