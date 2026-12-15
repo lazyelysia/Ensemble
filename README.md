@@ -4,6 +4,8 @@ A desktop app and command line tool that generates images with ComfyUI workflows
 imported as a library from your existing checkout: no server, no browser tab. On top of that it adds
 characters with outfits, saved LoRA chains, upscale and refine, a gallery, and a server for a phone app.
 
+<img width="1920" height="1129" alt="Screenshot From 2026-12-15 14-08-18" src="https://github.com/user-attachments/assets/3662700e-b56c-4990-b469-da396c357999" />
+
 ## Setup
 
 You need a working ComfyUI checkout and its venv. Copy `config.example.ini` to `config.ini` and point it at them:
