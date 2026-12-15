@@ -23,6 +23,9 @@ The config file is INI and uses the same sections and keys as ComfyUI-DiscordBot
     [OUTPUT]           dir (where images are saved)
     [CHARACTERS]       dir (character files, see ``characters``)
     [ENGINE]           comfy_dir, python, fast_disk
+    [SERVER]           enabled, port (the phone app, see ``server``)
+    [CHAT]             url, default_model, user_name, num_ctx, num_gpu, keep_alive, summarise_at,
+                       summarise_hard, keep_recent, memory_budget, image_size (see ``chat``)
 
 The bot's ``[UPSCALE] config`` key is ignored: it points at a workflow that needs the
 impact-pack custom nodes. ``populate`` is the port of the bot's ``populate_nodes``.
@@ -103,6 +106,18 @@ class Settings:
     python: Optional[str] = None     # interpreter the launchers run (ComfyUI's venv)
     server_enabled: Optional[bool] = None  # the window serves the phone app ([SERVER], see server.py)
     server_port: Optional[int] = None
+    # Character chat through Ollama ([CHAT], see chat.py). None: chat.py's defaults.
+    chat_url: Optional[str] = None
+    chat_default_model: Optional[str] = None
+    chat_user_name: Optional[str] = None
+    chat_num_ctx: Optional[int] = None
+    chat_num_gpu: Optional[int] = None
+    chat_keep_alive: Optional[str] = None
+    chat_summarise_at: Optional[float] = None
+    chat_summarise_hard: Optional[float] = None
+    chat_keep_recent: Optional[int] = None
+    chat_memory_budget: Optional[float] = None
+    chat_image_size: Optional[int] = None
     source: Optional[str] = None  # config file these came from, for messages
 
     def merged(self, **overrides: Any) -> "Settings":
@@ -154,6 +169,17 @@ _CONFIG_MAP = (
     ("ENGINE", ("fast_disk",), "fast_disk", _bool),
     ("SERVER", ("enabled",), "server_enabled", _bool),
     ("SERVER", ("port",), "server_port", int),
+    ("CHAT", ("url",), "chat_url", str),
+    ("CHAT", ("default_model",), "chat_default_model", str),
+    ("CHAT", ("user_name",), "chat_user_name", str),
+    ("CHAT", ("num_ctx",), "chat_num_ctx", int),
+    ("CHAT", ("num_gpu",), "chat_num_gpu", int),
+    ("CHAT", ("keep_alive",), "chat_keep_alive", str),
+    ("CHAT", ("summarise_at",), "chat_summarise_at", float),
+    ("CHAT", ("summarise_hard",), "chat_summarise_hard", float),
+    ("CHAT", ("keep_recent",), "chat_keep_recent", int),
+    ("CHAT", ("memory_budget",), "chat_memory_budget", float),
+    ("CHAT", ("image_size",), "chat_image_size", int),
 )
 # Fields that hold a path, relative to the config file's folder.
 PATH_FIELDS = ("workflow", "img2img_workflow", "output_dir", "characters_dir", "lora_packs_dir", "comfy_dir")

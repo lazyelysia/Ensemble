@@ -139,6 +139,7 @@ It uses the same INI sections as ComfyUI-DiscordBot's `config.properties`, so yo
 | `[OUTPUT]` | `dir` (default `./output`) | `-o` |
 | `[CHARACTERS]` | `dir` (default `characters/` next to the config file) | `-C` / `--character` |
 | `[ENGINE]` | `comfy_dir` (the ComfyUI checkout), `python` (its venv's interpreter; empty: `venv/` or `.venv/` in `comfy_dir`), `fast_disk` (`true` / `false`) | `--comfy-dir`, `$ENSEMBLE_PYTHON`, `--fast-disk` |
+| `[CHAT]` | Character chat through Ollama (work in progress): `url`, `default_model`, `user_name` (fills `{{user}}`), `num_ctx` / `num_gpu` (context size and GPU layers, sent with every request; default 8192 / 16), `keep_alive`, `summarise_at` / `summarise_hard` / `keep_recent`, `memory_budget`, `image_size` | |
 
 Relative paths are relative to the config file's folder. `[LORA] loras = none` removes every LoRA, the workflow's
 too (empty keeps the workflow's). The GUI writes this file (`settings.update_config`): it rewrites the keys that
