@@ -47,7 +47,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 from . import characters
 from . import chat_memory as CM
@@ -204,12 +204,27 @@ class _Env:
     user_name: str
     model: str
     num_ctx: int
+    vision: bool = True             # the model takes images; if not, they go as captions, covers not at all
 
     def fill(self, text: str) -> str:
         return fill(text, self.char_name, self.user_name)
 
 
 ImageSource = Union[Path, str, bytes, Tuple[Union[Path, str, bytes], str]]
+
+_VISION: Dict[str, bool] = {}   # model -> whether it takes images (Ollama's "vision" capability)
+
+
+def sees_images(client: OllamaClient, model: str) -> bool:
+    """Whether ``model`` takes images, asked once per model. Unknown (Ollama too old to say, or
+    the model can't be shown) counts as yes, so the chat's own reply reports any real problem."""
+    if model not in _VISION:
+        try:
+            caps = client.show(model).get("capabilities")
+        except OllamaError:
+            return True
+        _VISION[model] = caps is None or "vision" in caps
+    return _VISION[model]
 
 
 # ------------------------------------------------------------------ the session
@@ -252,8 +267,11 @@ class ChatSession:
         if need_model and not model:
             raise OllamaError("No chat model is set",
                               "Pick a model in the character's chat settings, or set [CHAT] default_model")
+        # Asking Ollama is a request: estimates (need_model=False, maybe on the GUI thread) only
+        # use what an earlier send found out.
+        vision = (sees_images(self.client, model) if need_model and model else _VISION.get(model, True))
         return _Env(s, char, (char.name if char else "") or s.name or self.cid, s.resolved_user(self.cfg),
-                    model, s.num_ctx or self.cfg.num_ctx)
+                    model, s.num_ctx or self.cfg.num_ctx, vision)
 
     def _save(self) -> None:
         self.store.save(self.cid, self.chat)
@@ -344,7 +362,7 @@ class ChatSession:
                 system = f"{system}\n\nAbout {env.char_name}:\n{env.fill(about)}".strip()
         if system:
             parts.append(Part("system", system))
-        cover = char.cover_path() if (s.show_cover and char) else None
+        cover = char.cover_path() if (s.show_cover and env.vision and char) else None
         if cover:
             parts.append(Part("system", f"This is you, {env.char_name}.", cover=cover))
         memory, cut = self.memory_text(env)
@@ -355,7 +373,7 @@ class ChatSession:
                 env.fill(x.text) for x in self.chat.summaries)))
         recent = {m.id for m in self.chat.messages[-self.cfg.keep_recent:]} if self.cfg.keep_recent > 0 else set()
         for m in self.unsummarised():
-            if m.id in recent and m.images:
+            if m.id in recent and m.images and env.vision:
                 paths = []
                 for ref in m.images:
                     try:
@@ -573,6 +591,8 @@ class ChatSession:
         if not todo:
             return 0
         env = self._env()
+        if not env.vision:   # it can't see them: they stay "not described"
+            return 0
         done = 0
         for m, i in todo:
             ref = m.images[i]
