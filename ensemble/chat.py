@@ -450,6 +450,7 @@ class Summary:
     ts: str = ""
     tokens: int = 0
     stale: bool = False             # a message inside it was edited or deleted: rebuild before the next send
+    parts: List["Summary"] = field(default_factory=list)   # a merged chunk keeps the two it was made from
 
     def to_json(self) -> dict:
         d: Dict[str, Any] = {"from": self.from_id, "through": self.through, "text": self.text, "ts": self.ts}
@@ -457,12 +458,15 @@ class Summary:
             d["tokens"] = self.tokens
         if self.stale:
             d["stale"] = True
+        if self.parts:
+            d["parts"] = [p.to_json() for p in self.parts]
         return d
 
     @classmethod
     def from_json(cls, d: dict) -> "Summary":
         return cls(from_id=str(d["from"]), through=str(d["through"]), text=str(d.get("text") or ""),
-                   ts=str(d.get("ts") or ""), tokens=int(d.get("tokens") or 0), stale=bool(d.get("stale")))
+                   ts=str(d.get("ts") or ""), tokens=int(d.get("tokens") or 0), stale=bool(d.get("stale")),
+                   parts=[cls.from_json(p) for p in d.get("parts") or []])
 
 
 @dataclass
@@ -474,6 +478,8 @@ class Chat:
     messages: List[Message] = field(default_factory=list)
     summaries: List[Summary] = field(default_factory=list)
     next_id: int = 1                # message ids are never reused, so logs and summaries can name them
+    context: int = 0                # tokens in the last context sent + its reply (the context meter)
+    calib: float = 1.0              # text tokens seen / estimated, from the last reply (chat_session)
 
     def add(self, role: str, content: str, **kw: Any) -> Message:
         if role not in ("user", "assistant"):
@@ -491,6 +497,7 @@ class Chat:
     def to_json(self) -> dict:
         return {"version": FORMAT_VERSION, "id": self.id, "title": self.title, "created": self.created,
                 "updated": self.updated, "next_id": self.next_id,
+                "context": {"tokens": self.context, "calib": round(self.calib, 4)},
                 "messages": [m.to_json() for m in self.messages],
                 "summaries": [s.to_json() for s in self.summaries]}
 
@@ -500,9 +507,11 @@ class Chat:
             raise ValueError("unknown chat format")
         messages = [Message.from_json(m) for m in d.get("messages") or []]
         used = [int(m.id[1:]) for m in messages if re.fullmatch(r"m\d+", m.id)]
+        ctx = d.get("context") if isinstance(d.get("context"), dict) else {}
         return cls(id=str(d["id"]), title=str(d.get("title") or ""), created=str(d.get("created") or ""),
                    updated=str(d.get("updated") or ""), messages=messages,
                    summaries=[Summary.from_json(s) for s in d.get("summaries") or []],
+                   context=int(ctx.get("tokens") or 0), calib=float(ctx.get("calib") or 1.0),
                    next_id=max([int(d.get("next_id") or 1)] + [n + 1 for n in used]))
 
 
@@ -754,3 +763,12 @@ class ChatStore:
                 im.save(buf, format="JPEG", quality=90)
             _write_atomic(dest, buf.getvalue())
             return ImageRef(file=dest.name, source=str(source or ""))
+
+    def remove_images(self, cid: str, chat_id: str, refs: List[ImageRef]) -> None:
+        """Delete the stored copies of a deleted message's images (missing ones are skipped)."""
+        with self._lock:
+            for ref in refs:
+                try:
+                    self.image_path(cid, chat_id, ref.file).unlink()
+                except (ChatNotFound, OSError):
+                    pass
