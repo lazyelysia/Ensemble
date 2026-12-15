@@ -331,6 +331,10 @@ class Chats:
         return self._quick(cid, chat_id, lambda s: s.add_picture(msg_id, path, caption), source,
                            touch=False)
 
+    def remove_picture(self, cid: str, chat_id: str, file: str, source: str = "desktop") -> Message:
+        """Delete a picture of the scene, keeping its reply (``ChatSession.remove_picture``)."""
+        return self._quick(cid, chat_id, lambda s: s.remove_picture(file), source, touch=False)
+
     def trash_chat(self, cid: str, chat_id: str, source: str = "desktop") -> Entry:
         """Move the chat to the trash; its queued requests are dropped. ChatBusy while the worker
         has it (cancel first)."""

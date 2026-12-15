@@ -836,6 +836,22 @@ class ChatSession:
         self._save()
         return m
 
+    def remove_picture(self, file: str) -> Message:
+        """Delete a picture of the scene (by its stored file name) and keep the reply it pictured.
+        Only a reply's pictures: one the user attached is part of what they sent (edit or delete
+        that message instead). LookupError if it's gone, ValueError if it's an attachment."""
+        for m in self.chat.messages:
+            ref = next((r for r in m.images if r.file == file), None)
+            if ref is None:
+                continue
+            if m.role != "assistant":
+                raise ValueError("only a picture of the scene can be deleted on its own")
+            m.images.remove(ref)
+            self.store.remove_images(self.cid, self.chat.id, [ref])
+            self._save()
+            return m
+        raise LookupError(f"no picture {file}")
+
     # -------------------------------------------------------------- summarising
     def transcript(self, msgs: Iterable[Message], env: _Env) -> str:
         """Lines for the summariser: each under its speaker's name, placeholders filled."""

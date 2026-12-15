@@ -29,7 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from PySide6.QtCore import QBuffer, QByteArray, QObject, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QColor, QDesktopServices, QDoubleValidator, QFont, QFontMetrics, QGuiApplication, QImage,
                            QIcon, QImageReader, QIntValidator, QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
@@ -46,7 +46,7 @@ from .chat_service import (CONDENSE, CONTINUE, MEMORY, REBUILD, REGENERATE, REPL
 from .chat_session import CHARS_PER_TOKEN, Notice, Usage, num, worn_outfit
 from .gui_characters import draw_cover, load_cover, placeholder_cover
 from .service import IMAGE_SUFFIXES
-from .widgets import ElidedLabel, Switch, button, field, hline, icon_button, label, section_label, set_tone
+from .widgets import ElidedLabel, Lightbox, Switch, button, field, hline, icon_button, label, section_label, set_tone
 
 Key = Tuple[str, str]
 MAX_BUBBLE = 680          # widest a message bubble gets
@@ -546,13 +546,16 @@ class Attachment:
 # ====================================================================== transcript rows
 class ImageBubble(QWidget):
     """A message's picture as a bubble of its own, the picture's shape with rounded corners (as a
-    messaging app shows a sent picture). Click, or Enter when focused, to open it."""
+    messaging app shows a sent picture). Click, or Enter when focused, to view it. A picture of the
+    scene (``deletable``) has a delete button on hover, and Delete picture in its menu."""
     clicked = Signal(str)
+    delete_requested = Signal(str)
     RADIUS = 12.0
 
-    def __init__(self, path: Path, caption: str, max_w: int, max_h: int) -> None:
+    def __init__(self, path: Path, caption: str, max_w: int, max_h: int, deletable: bool = False) -> None:
         super().__init__()
         self.path = path
+        self.deletable = deletable
         got = picture(path, max_w, max_h)
         self.pm = got[0] if got else None
         self.natural = got[1] if got else QSize(min(max_w, 220), min(max_h, 160))
@@ -561,7 +564,31 @@ class ImageBubble(QWidget):
         self.setAccessibleName("Open attached image")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.trash: Optional[QToolButton] = None
+        if deletable:
+            self.trash = icon_button("trash", "Delete this picture (the reply stays)", size=28, icon_size=14,
+                                     color=theme.TEXT)
+            self.trash.setParent(self)
+            self.trash.setStyleSheet("QToolButton { background: rgba(8, 10, 14, 200); border: none; border-radius: 14px; }"
+                                     "QToolButton:hover { background: rgba(127, 29, 29, 230); }")
+            self.trash.clicked.connect(lambda: self.delete_requested.emit(str(self.path)))
+            self.trash.hide()
         self.setFixedSize(self.natural)
+
+    def resizeEvent(self, e) -> None:
+        super().resizeEvent(e)
+        if self.trash is not None:
+            self.trash.move(self.width() - self.trash.width() - 6, 6)
+
+    def contextMenuEvent(self, e) -> None:
+        m = QMenu(self)
+        m.addAction("View", lambda: self.clicked.emit(str(self.path)))
+        m.addAction("Open in another app", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path))))
+        if self.deletable:
+            m.addSeparator()
+            m.addAction(theme.icon("trash", theme.RED, size=16), "Delete picture",
+                        lambda: self.delete_requested.emit(str(self.path)))
+        m.exec(e.globalPos())
 
     def paintEvent(self, _e) -> None:
         p = QPainter(self)
@@ -595,15 +622,22 @@ class ImageBubble(QWidget):
         if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.clicked.emit(str(self.path))
             return
+        if e.key() == Qt.Key.Key_Delete and self.deletable:
+            self.delete_requested.emit(str(self.path))
+            return
         super().keyPressEvent(e)
 
     def enterEvent(self, e) -> None:
         self._hover = True
+        if self.trash is not None:
+            self.trash.show()
         self.update()
         super().enterEvent(e)
 
     def leaveEvent(self, e) -> None:
         self._hover = False
+        if self.trash is not None:
+            self.trash.hide()
         self.update()
         super().leaveEvent(e)
 
@@ -621,16 +655,18 @@ class Pictures(QWidget):
     """A message's pictures, under its text: a lone one large, several in rows of one height (as
     many to a row as fit). Each keeps its own shape; a row too wide for the window shrinks."""
     clicked = Signal(str)
+    delete_requested = Signal(str)
 
-    def __init__(self, images: Sequence[Tuple[Path, str]], right: bool) -> None:
+    def __init__(self, images: Sequence[Tuple[Path, str]], right: bool, deletable: bool = False) -> None:
         super().__init__()
         self.right = right
         lone = len(images) == 1
         self.pics: List[ImageBubble] = []
         for path, caption in images:
-            pic = ImageBubble(path, caption, IMAGE_W, IMAGE_H if lone else IMAGE_ROW_H)
+            pic = ImageBubble(path, caption, IMAGE_W, IMAGE_H if lone else IMAGE_ROW_H, deletable)
             pic.setParent(self)
             pic.clicked.connect(self.clicked)
+            pic.delete_requested.connect(self.delete_requested)
             self.pics.append(pic)
         self.arrange(MAX_BUBBLE)
 
@@ -669,6 +705,108 @@ class Pictures(QWidget):
         return width
 
 
+class ChatViewer(Lightbox):
+    """The Gallery's in-window viewer, for a chat's pictures: every picture in the chat, oldest
+    first, its time and caption below. A picture of the scene can be deleted here (the trash
+    button, Delete, or the menu); the reply stays."""
+    delete_requested = Signal(str)
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.name.setFont(theme.font(13))
+        self.items: List[Tuple[Path, str, bool]] = []   # path, caption line, deletable
+        self.index = -1
+        self.step_requested.connect(self._step)
+        self.canvas.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.canvas.customContextMenuRequested.connect(self._menu)
+        self.trash_btn = self._button("trash", "Delete this picture (Delete). The reply stays.", 40, 18)
+        self.trash_btn.clicked.connect(self._delete)
+
+    def current(self) -> Optional[Tuple[Path, str, bool]]:
+        return self.items[self.index] if 0 <= self.index < len(self.items) else None
+
+    def show_items(self, items: List[Tuple[Path, str, bool]], path: Path) -> None:
+        self.items = items
+        self.index = next((i for i, it in enumerate(items) if it[0] == path), 0 if items else -1)
+        self._show()
+
+    def set_items(self, items: List[Tuple[Path, str, bool]]) -> None:
+        """The chat changed: keep the picture on show, or show the one now in its place."""
+        cur = self.current()
+        self.items = items
+        if not items:
+            self.close_box()
+            return
+        i = next((i for i, it in enumerate(items) if cur is not None and it[0] == cur[0]), None)
+        if i is not None:   # still there: only its place and caption may have changed (keep the zoom)
+            self.index = i
+            self._caption(cur[0].name, i, len(items))
+            self._label()
+            return
+        self.index = max(0, min(self.index, len(items) - 1))
+        self._show()
+
+    def _show(self) -> None:
+        cur = self.current()
+        if cur is None:
+            return
+        reader = QImageReader(str(cur[0]))
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if img.isNull():
+            self.set_unreadable(str(cur[0]), self.index, len(self.items))
+        else:
+            self.set_pixmap(QPixmap.fromImage(img), str(cur[0]), self.index, len(self.items))
+        self._label()
+
+    def _label(self) -> None:
+        cur = self.current()
+        self.name.setText(cur[1] if cur else "")
+        self.name.setToolTip(cur[1] if cur else "")
+        self.trash_btn.setVisible(bool(cur and cur[2]))
+
+    def _step(self, delta: int) -> None:
+        if 0 <= self.index + delta < len(self.items):
+            self.index += delta
+            self._show()
+
+    def _delete(self) -> None:
+        cur = self.current()
+        if cur is not None and cur[2]:
+            self.delete_requested.emit(str(cur[0]))
+
+    def _menu(self, pos: QPoint) -> None:
+        cur = self.current()
+        if cur is None:
+            return
+        m = QMenu(self)
+        m.addAction("Open in another app", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(cur[0]))))
+        if cur[2]:
+            m.addSeparator()
+            a = m.addAction(theme.icon("trash", theme.RED, size=16), "Delete picture", self._delete)
+            a.setShortcut(Qt.Key.Key_Delete)
+            a.setShortcutVisibleInContextMenu(True)
+        m.exec(self.canvas.mapToGlobal(pos))
+
+    def _layout(self) -> None:
+        super()._layout()
+        if hasattr(self, "trash_btn"):
+            self.trash_btn.move(self.close_btn.x() - 10 - self.trash_btn.width(), 16)
+
+    def event(self, event) -> bool:
+        # Delete is this viewer's while it's open, not a window shortcut's
+        if event.type() == QEvent.Type.ShortcutOverride and event.key() == Qt.Key.Key_Delete:
+            event.accept()
+            return True
+        return super().event(event)
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Delete:
+            self._delete()
+        else:
+            super().keyPressEvent(event)
+
+
 class Bubble(QFrame):
     def __init__(self, mine: bool, text: str, pending: bool = False) -> None:
         super().__init__()
@@ -704,6 +842,7 @@ class MessageRow(Row):
 
     action = Signal(str, str)        # action, message id
     image_clicked = Signal(str)
+    picture_delete = Signal(str)     # a picture of the scene's path
 
     def __init__(self, m: Message, speaker: str, images: Sequence[Tuple[Path, str]], *, last_reply: bool = False,
                  can_regenerate: bool = False, editing: bool = False, later: int = 0, stream: bool = False,
@@ -763,8 +902,10 @@ class MessageRow(Row):
             cv.addLayout(brow)
             if images:
                 # each picture a bubble of its own under the text, in the picture's own shape
-                self.pictures = Pictures(images, right=self.mine)
+                # a reply's pictures are of the scene: each can go on its own, the reply staying
+                self.pictures = Pictures(images, right=self.mine, deletable=not self.mine)
                 self.pictures.clicked.connect(self.image_clicked)
+                self.pictures.delete_requested.connect(self.picture_delete)
                 irow = QHBoxLayout()
                 irow.setContentsMargins(0, 0, 0, 0)
                 if self.mine:
@@ -958,6 +1099,7 @@ class ChatPage(QWidget):
         self.editing: Optional[str] = None
         self.memory_dialog: Optional[MemoryDialog] = None
         self.pictures = None                              # chat_pictures.ScenePictures, once the engine exists
+        self.viewer: Optional[ChatViewer] = None          # the chat's pictures over the window, once opened
         self._rows: Dict[tuple, Tuple[tuple, QWidget]] = {}
         self._char_rows: Dict[str, Clickable] = {}
         self._chat_rows: Dict[str, Clickable] = {}
@@ -1475,8 +1617,13 @@ class ChatPage(QWidget):
         if self.memory_dialog is not None:
             self.memory_dialog.set_chat(cid, chat_id)
 
+    def hideEvent(self, e) -> None:
+        self._close_viewer()   # another page: the chat's pictures don't stay over it
+        super().hideEvent(e)
+
     def _close_view(self) -> None:
         """Leave the open chat: keep its draft, and let the service update its memory."""
+        self._close_viewer()
         key = self.key
         if key is None:
             self.chat_id, self.chat = None, None
@@ -1517,6 +1664,8 @@ class ChatPage(QWidget):
             return
         if self.editing and self.chat.find(self.editing) is None:
             self.editing = None
+        if self.viewer is not None and self.viewer.isVisible():
+            self.viewer.set_items(self._viewer_items())
         self._update_header()
         self._update_meter()
         self._render()
@@ -1804,6 +1953,7 @@ class ChatPage(QWidget):
         row = MessageRow(m, name, self._image_paths(m), **kw)
         row.action.connect(self._message_action)
         row.image_clicked.connect(self._open_image)
+        row.picture_delete.connect(self._delete_picture)
         if row.editor is not None:
             QTimer.singleShot(0, row.editor.setFocus)
         return row
@@ -1911,8 +2061,39 @@ class ChatPage(QWidget):
         if stick:
             QTimer.singleShot(0, self._scroll_end)
 
+    def _viewer_items(self) -> List[Tuple[Path, str, bool]]:
+        """Every picture in the open chat, oldest first: (path, its time and caption, deletable)."""
+        out = []
+        for m in self.chat.messages if self.chat is not None else []:
+            scene = m.role == "assistant"
+            for path, caption in self._image_paths(m):
+                what = caption or ("Picture of the scene" if scene else "Attached image")
+                out.append((path, " · ".join(b for b in (fmt_time(m.ts), what) if b), scene))
+        return out
+
     def _open_image(self, path: str) -> None:
-        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        """The chat's pictures in the Gallery's viewer, over the whole window."""
+        if self.viewer is None:
+            self.viewer = ChatViewer(self.window())
+            self.viewer.delete_requested.connect(self._delete_picture)
+            self.viewer.closed.connect(lambda: self.input.setFocus())
+        self.viewer.show_items(self._viewer_items(), Path(path))
+        self.viewer.open_box()
+
+    def _close_viewer(self) -> None:
+        if self.viewer is not None:
+            self.viewer.close_box()
+
+    def _delete_picture(self, path: str) -> None:
+        """Delete a picture of the scene; the reply it pictured stays."""
+        box = QMessageBox(QMessageBox.Icon.Question, "Delete picture",
+                          "Delete this picture of the scene? The reply stays, and so does the picture in the "
+                          "gallery.", parent=self.window())
+        ok = box.addButton("Delete", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.exec()
+        if box.clickedButton() is ok:
+            self._request(self.chats.remove_picture, Path(path).name)
 
     # ------------------------------------------------------------------ actions
     def _request(self, fn: Callable[..., Any], *args) -> Optional[Any]:

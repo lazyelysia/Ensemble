@@ -27,6 +27,8 @@ POST   ``.../chats/{chat}/reply``                  ``{kind: reply | continue | r
 POST   ``.../chats/{chat}/summarise``              "Summarise now" (202)
 DELETE ``.../chats/{chat}/requests``               stop the reply, drop what's queued for the chat
 GET    ``.../chats/{chat}/images/{file}``          an attached image (``?w=``: a JPEG thumbnail)
+DELETE ``.../chats/{chat}/images/{file}``          a picture of the scene, keeping its reply (400
+                                                   for one the user attached)
 PUT    ``.../chats/{chat}/outfit``                 ``{outfit: id | "none" | ""}``: what the character
                                                    wears in this chat ("": its default); the chat
 POST   ``.../chats/{chat}/picture``                picture the scene at the last reply (202
@@ -544,6 +546,15 @@ def add_routes(app, hub, h) -> None:
         await call(c.delete_message, cid, chat_id, mid, source=h.source(request))
         return chat_response(await call(chat_body, cid, chat_id))
 
+    async def delete_picture(request):
+        c = chats()
+        cid, chat_id = ids(request)
+        stale = await check_rev(request, cid, chat_id)
+        if stale is not None:
+            return stale
+        await call(c.remove_picture, cid, chat_id, request.match_info["file"], source=h.source(request))
+        return chat_response(await call(chat_body, cid, chat_id))
+
     async def post_reply(request):
         c = chats()
         cid, chat_id = ids(request)
@@ -686,6 +697,7 @@ def add_routes(app, hub, h) -> None:
     r.add_post(f"{one}/summarise", post_summarise)
     r.add_delete(f"{one}/requests", cancel)
     r.add_get(f"{one}/images/{{file}}", chat_image)
+    r.add_delete(f"{one}/images/{{file}}", delete_picture)
     r.add_put(f"{one}/outfit", put_outfit)
     r.add_post(f"{one}/picture", post_picture)
     r.add_delete(f"{one}/picture", cancel_picture)
