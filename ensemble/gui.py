@@ -18,7 +18,8 @@ own (QSettings).
 
 Layout: an icon rail switches between Generate (settings | viewer with a filmstrip |
 details and queue), Characters (``gui_characters``), Gallery (searchable grid |
-details), Settings (``gui_settings``) and Recently deleted (``gui_trash``). Clicking a
+details), Chat (``gui_chat``, on ``chat_service.Chats``: chat with characters through Ollama),
+Settings (``gui_settings``) and Recently deleted (``gui_trash``). Clicking a
 character opens the Gallery page scoped to it (its images, Refined first). The look lives
 in ``theme`` and ``widgets``.
 
@@ -57,7 +58,9 @@ from .engine import Engine, find_comfy_dir
 from .gui_lorapacks import PackMenu
 from .gui_phone import PhoneCard, PhoneHost
 from .server import DEFAULT_PORT
+from .chat_service import Chats
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
+from .gui_chat import ChatPage, ChatSettingsCard, SendToChatDialog
 from .gui_settings import DEFAULT_PATHS, SettingsPage
 from .gui_trash import TrashPage
 from .pipeline import find_installed, load_source
@@ -72,7 +75,7 @@ from .service import (FORM_FIELDS, IMAGE_SUFFIXES, MAX_SEED, GenerateJob, JobRun
 from .trash import Trash
 
 APP_NAME = "ensemble"
-PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH = range(5)
+PAGE_GENERATE, PAGE_CHARACTERS, PAGE_GALLERY, PAGE_SETTINGS, PAGE_TRASH, PAGE_CHAT = range(6)
 # Form fields (service.FORM_FIELDS) that are combos, filled once ComfyUI has listed the files.
 NEEDS_LISTS = ("diffusion_model", "vae", "text_encoder", "loras", "disabled_loras", "sampler", "scheduler", "upscale_model")
 THUMB = 256          # size thumbnails are loaded at (short side; sharp up to the gallery's top zoom)
@@ -250,6 +253,9 @@ class MainWindow(QMainWindow):
         self.library = Library(self.config_file, lambda: self.raw, lambda: self.out_dir, Trash())
         self.library_events = LibraryEvents(self.library.events, self)
         self.library_events.event.connect(self._on_library_event)
+        # Character chat through Ollama: the only writer of chat files; its worker thread starts on first use.
+        self.chats = Chats.for_library(self.library)
+        self.chat_events = LibraryEvents(self.chats.events, self)
         self.character: Optional[Character] = None
         self.outfit: Optional[Outfit] = None  # the active character's outfit (None: base prompt alone)
         self.gallery_char: Optional[str] = None  # the Gallery page shows only this character's images
@@ -278,12 +284,14 @@ class MainWindow(QMainWindow):
 
         self._build_actions()
         self._build_ui()
+        self.chat_page.activity.connect(self._chat_activity)
         self._apply_to_form()
         self._connect_autosave()
         self._restore()
         self._scan_history()
         self.trash_page.reload()
         self.characters_page.set_folder(characters.characters_dir(self.raw))
+        self.chat_page.reload()
         self._set_character(self.qs.value("character", "") or None, quiet=True)
 
         self.worker = Worker(find_comfy_dir(comfy_dir, self.raw.comfy_dir), verbose,
@@ -369,6 +377,8 @@ class MainWindow(QMainWindow):
         new_chars = characters.characters_dir(self.raw) != old_chars
         if new_chars:
             self.characters_page.set_folder(characters.characters_dir(self.raw))
+            self.chat_page.reload()
+        self.chat_page.settings_changed()
         if self.out_dir != old_out or new_chars:
             self._output_dir_changed()
         self._sync_phone()
@@ -439,7 +449,10 @@ class MainWindow(QMainWindow):
                 self.raw = dataclasses.replace(self.raw, characters_dir=str(self.config_file.parent / d))
             if characters.characters_dir(self.raw) != old_chars:
                 self.characters_page.set_folder(characters.characters_dir(self.raw))
+                self.chat_page.reload()
                 self._output_dir_changed()
+        if any(k.startswith("chat_") for k in changes):
+            self.chat_page.settings_changed()
         if "lora_packs_dir" in changes:
             d = changes["lora_packs_dir"]
             if d and not Path(d).is_absolute():
@@ -474,6 +487,23 @@ class MainWindow(QMainWindow):
             self.phone_label.setToolTip(f"Phone server on {h.address}. Settings › Phone to pair or turn it off.")
         self.phone_label.setVisible(h.running)
 
+    # ------------------------------------------------------------------ chat
+    def _chat_activity(self, text: str) -> None:
+        """The status bar's chat label: what the chat worker is doing (hidden when idle)."""
+        self.chat_label.setText(f"<span style='color:{theme.ACCENT}'>●</span>&nbsp; Chat · {text}" if text else "")
+        self.chat_label.setVisible(bool(text))
+
+    def open_chat(self, cid: str) -> None:
+        """The character sheet's Chat button."""
+        self._show_page(PAGE_CHAT)
+        self.chat_page.open_character(cid)
+
+    def _send_to_chat(self, path: str) -> None:
+        dlg = SendToChatDialog(self, self.chat_page, Path(path), self.character.id if self.character else None)
+        if dlg.exec() and dlg.choice:
+            self._show_page(PAGE_CHAT)
+            self.chat_page.attach(dlg.choice[0], dlg.choice[1], Path(path))
+
     def _connect_autosave(self) -> None:
         for w in (self.model, self.vae, self.text_encoder, self.sampler, self.scheduler, self.upscale_model):
             w.currentIndexChanged.connect(self._form_changed)
@@ -505,6 +535,7 @@ class MainWindow(QMainWindow):
         act("Show Gallery", lambda: self._show_page(PAGE_GALLERY), ["Ctrl+3"])
         act("Show Settings", lambda: self._show_page(PAGE_SETTINGS), ["Ctrl+,"])
         act("Show Recently deleted", lambda: self._show_page(PAGE_TRASH), ["Ctrl+4"])
+        act("Show Chat", lambda: self._show_page(PAGE_CHAT), ["Ctrl+5"])
         act("Fullscreen", self._toggle_fullscreen, ["F11"])
         act("Save image as…", self._save_as, [QKeySequence.StandardKey.SaveAs])
 
@@ -525,17 +556,27 @@ class MainWindow(QMainWindow):
         self.characters_page.open_image.connect(self._open_in_viewer)
         self.characters_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
         self.characters_page.changed.connect(self._characters_changed)
+        self.characters_page.open_chat.connect(self.open_chat)
+        self.characters_page.chats = self.chats
         self.pages.addWidget(self.characters_page)
         self.pages.addWidget(self._build_gallery_page())
         self.settings_page = SettingsPage()
         self.settings_page.changed.connect(self._settings_page_changed)
         self.settings_page.open_config.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.config_file))))
+        self.chat_card = ChatSettingsCard()
+        self.chat_card.changed.connect(self._settings_page_changed)
+        self.settings_page.add_card(self.chat_card)
         self.pages.addWidget(self.settings_page)
         self.trash_page = TrashPage(self.library, self.library_events, self._load_thumbs, lambda: self.out_dir)
         self.trash_page.restored.connect(self._restored_from_trash)
         self.trash_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        self.trash_page.set_chats(self.chats, self.chat_events, lambda: self.characters_page.chars)
         self.pages.addWidget(self.trash_page)
+        self.chat_page = ChatPage(self.chats, self.chat_events, lambda: self.characters_page.chars)
+        self.chat_page.status.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        self.chat_page.edit_settings.connect(lambda cid: self.characters_page.edit(cid, chat=True))
+        self.pages.addWidget(self.chat_page)
         h.addWidget(self._build_rail())
         h.addWidget(self.pages, 1)
         self.setCentralWidget(root)
@@ -580,7 +621,8 @@ class MainWindow(QMainWindow):
         self.nav = QButtonGroup(self)
         for i, name, tip in ((PAGE_GENERATE, "sparkles", "Generate (Ctrl+1)"),
                              (PAGE_CHARACTERS, "user", "Characters (Ctrl+2)"),
-                             (PAGE_GALLERY, "grid", "Gallery (Ctrl+3)")):
+                             (PAGE_GALLERY, "grid", "Gallery (Ctrl+3)"),
+                             (PAGE_CHAT, "chat", "Chat (Ctrl+5)")):
             b = rail_button(name, tip)
             b.setCheckable(True)
             self.nav.addButton(b, i)
@@ -736,6 +778,10 @@ class MainWindow(QMainWindow):
         self.phone_label = QLabel()
         self.phone_label.setFont(theme.font(11))
         self.phone_label.setVisible(False)
+        self.chat_label = QLabel()
+        self.chat_label.setFont(theme.font(11))
+        self.chat_label.setVisible(False)
+        sb.addWidget(self.chat_label)
         sb.addPermanentWidget(self.phone_label)
         sb.addPermanentWidget(self.dir_label)
         sb.addPermanentWidget(self.count_label)
@@ -1428,6 +1474,7 @@ class MainWindow(QMainWindow):
                 self._fill_combos()
             self.packs.restore()
             self.settings_page.set_values(self.raw, self.config_file, self._path_defaults())
+            self.chat_card.set_values(self.raw)
             if self.ready:
                 self.settings_page.set_lists(self.lists["samplers"], self.lists["schedulers"], self.raw)
             self._update_template_hint()
@@ -1635,6 +1682,7 @@ class MainWindow(QMainWindow):
 
     def _characters_changed(self) -> None:
         HistoryFilter.character_names = {c.id: c.name for c in self.characters_page.chars.values()}
+        self.chat_page.reload()
         cid = self.character.id if self.character else self.qs.value("character", "") or None
         self._set_character(cid if cid in self.characters_page.chars else None, quiet=True)
         if self.gallery_char and self.gallery_char not in self.characters_page.chars:  # deleted
@@ -1691,6 +1739,9 @@ class MainWindow(QMainWindow):
         self.worker.submit(job)
 
     def cancel(self) -> None:
+        if self.pages.currentIndex() == PAGE_CHAT:  # Escape on the Chat page stops the reply
+            self.chat_page.stop()
+            return
         if self.busy or self.queued:
             self.worker.cancel()
             self.progress_card.set_status("Cancelling…")
@@ -2318,6 +2369,7 @@ class MainWindow(QMainWindow):
             if self.character:
                 c = self.character
                 m.addAction(f"Use as {c.name}'s cover", lambda: self.characters_page.set_cover_from(c.id, path))
+            m.addAction(theme.icon("chat", theme.TEXT2, size=16), "Send to chat…", lambda: self._send_to_chat(path))
             m.addSeparator()
             m.addAction("Copy prompt", lambda: self._copy_info("positive"))
             m.addAction("Copy seed", lambda: self._copy_info("seed"))
@@ -2420,6 +2472,8 @@ class MainWindow(QMainWindow):
             self.fs_view.close()
         self._set_engine("Shutting down…", theme.AMBER)
         self.phone.stop()
+        self.chat_page.shutdown()
+        self.chats.stop(timeout=2.0)  # a running reply stops at once; a summary may take a moment
         for loader in self.loaders:
             loader.requestInterruption()
         self.worker.stop()

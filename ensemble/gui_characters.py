@@ -1,6 +1,7 @@
 """The Characters page: a roster of characters (cards), the selected character's sheet
 (base prompt to copy, negative, LoRAs, outfits, its images, notes) and the editor dialog
-(with ``OutfitsEditor`` for the character's outfits).
+(with ``OutfitsEditor`` for the character's outfits and, given ``chats``, the Chat section,
+``gui_chat.ChatSettingsEditor``, saved to the character's ``chat/settings.toml``).
 Double-clicking a card (or Enter) opens that character's gallery (``open_gallery``, shown by the window).
 
 Characters are folders in the characters folder (see ``characters``); this page reads them
@@ -193,6 +194,7 @@ class CharactersPage(QWidget):
     generate_outfit = Signal(str, str)  # character id, outfit id
     open_gallery = Signal(str)    # character id
     open_image = Signal(str)      # image path
+    open_chat = Signal(str)       # character id: the Chat page, on its newest chat
     status = Signal(str)
     changed = Signal()            # characters added, edited or removed
 
@@ -210,6 +212,7 @@ class CharactersPage(QWidget):
         self.template: Optional[str] = None
         self.lora_names: List[str] = []
         self.selected: Optional[str] = None
+        self.chats = None             # chat_service.Chats, set by the window: the editor's Chat section
         self.model = QStandardItemModel(self)
         self.proxy = RosterFilter(self)
         self.proxy.setSourceModel(self.model)
@@ -390,7 +393,11 @@ class CharactersPage(QWidget):
         full.setToolTip("Copy the base prompt (and the default outfit's) with the quality template appended, "
                         "ready to paste elsewhere")
         full.clicked.connect(self._copy_full)
+        chat = button("Chat", "chat")
+        chat.setToolTip("Open this character's newest chat, or a new one if it has none")
+        chat.clicked.connect(lambda: self.selected and self.open_chat.emit(self.selected))
         acts.addWidget(self.gen_btn, 1)
+        acts.addWidget(chat)
         acts.addWidget(full)
         sv.addLayout(acts)
 
@@ -685,16 +692,19 @@ class CharactersPage(QWidget):
 
     def new_character(self, prefill: Optional[Character] = None, cover_from: Optional[str] = None) -> None:
         base = prefill or Character(id="", name="")
-        dlg = CharacterDialog(self, base, self.lora_names, self.current_image, cover_from=cover_from, new=True)
+        dlg = CharacterDialog(self, base, self.lora_names, self.current_image, cover_from=cover_from, new=True,
+                              chats=self.chats)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
-    def edit(self, cid: Optional[str], add_outfit: bool = False) -> None:
-        """Open the editor; ``add_outfit`` starts it on a new outfit, scrolled to the Outfits section."""
+    def edit(self, cid: Optional[str], add_outfit: bool = False, chat: bool = False) -> None:
+        """Open the editor; ``add_outfit`` starts it on a new outfit, scrolled to the Outfits section;
+        ``chat`` scrolls it to the Chat section."""
         c = self.get(cid)
         if c is None:
             return
-        dlg = CharacterDialog(self, c, self.lora_names, self.current_image, add_outfit=add_outfit)
+        dlg = CharacterDialog(self, c, self.lora_names, self.current_image, add_outfit=add_outfit,
+                              chats=self.chats, show_chat=chat)
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._save(dlg)
 
@@ -706,6 +716,14 @@ class CharactersPage(QWidget):
         except OSError as e:
             QMessageBox.warning(self, "Save character", f"Couldn't save {c.name}:\n{e}")
             return
+        ed = dlg.chat_editor
+        if ed is not None and self.chats is not None:
+            try:  # saved when edited, or to keep the copy of the name in step
+                old = self.chats.settings(c.id) if self.chats.store().has_settings(c.id) else None
+                if ed.touched() or (old is not None and old.name != c.name):
+                    self.chats.save_settings(c.id, dataclasses.replace(ed.result(), name=c.name))
+            except (OSError, ValueError, LookupError) as e:
+                QMessageBox.warning(self, "Save chat settings", f"Couldn't save {c.name}'s chat settings:\n{e}")
         self.status.emit(f"Saved {c.name} to {c.path}")
 
     def _on_event(self, ev: dict) -> None:
@@ -762,11 +780,14 @@ class CharactersPage(QWidget):
         m = QMenu(self)
         m.addAction("Open gallery", lambda: self.open_gallery.emit(c.id))
         m.addAction("Generate with", lambda: self.generate_with.emit(c.id))
+        m.addAction("Chat", lambda: self.open_chat.emit(c.id))
         if c.outfits:
             sub = m.addMenu("Generate in outfit")
             for o in c.outfits:
                 sub.addAction(o.name, lambda oid=o.id: self.generate_outfit.emit(c.id, oid))
         m.addAction("Edit…", lambda: self.edit(c.id))
+        if self.chats is not None:
+            m.addAction("Chat settings…", lambda: self.edit(c.id, chat=True))
         m.addAction("Duplicate…", lambda: self.duplicate(c.id))
         img = self.current_image()
         a = m.addAction(f"Use {Path(img).name if img else 'the selected image'} as cover",
@@ -805,7 +826,7 @@ class CharactersPage(QWidget):
 class CharacterDialog(QDialog):
     def __init__(self, parent: QWidget, char: Character, lora_names: List[str],
                  current_image: Callable[[], Optional[str]], cover_from: Optional[str] = None,
-                 new: bool = False, add_outfit: bool = False) -> None:
+                 new: bool = False, add_outfit: bool = False, chats=None, show_chat: bool = False) -> None:
         super().__init__(parent)
         self.char = char
         self.current_image = current_image
@@ -873,6 +894,16 @@ class CharacterDialog(QDialog):
         self.notes.setPlaceholderText("Anything worth remembering: strengths that work, references")
         self.notes.setFixedHeight(80)
         v.addWidget(field("Notes", self.notes))
+        self.chat_editor = None
+        if chats is not None:
+            from .gui_chat import ChatSettingsEditor  # gui_chat imports this module
+            try:
+                cs = chats.settings(char.id) if char.id else None
+            except (OSError, ValueError, LookupError):
+                cs = None
+            from .chat import ChatSettings
+            self.chat_editor = ChatSettingsEditor(cs or ChatSettings(name=char.name), chats.config(), char.id)
+            v.addWidget(self.chat_editor)
         v.addStretch(1)
 
         scroll = QScrollArea()
@@ -897,6 +928,9 @@ class CharacterDialog(QDialog):
         if add_outfit:
             self.outfits._add()
             QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(self.outfits, 0, 40))
+        if show_chat and self.chat_editor is not None:
+            QTimer.singleShot(0, lambda: scroll.verticalScrollBar().setValue(self.chat_editor.y() - 12))
+            QTimer.singleShot(0, self.chat_editor.prompt.setFocus)
 
     def _fill_cover_menu(self, m: QMenu) -> None:
         m.clear()
