@@ -98,6 +98,111 @@ Second record:
 CAPTION_PROMPT = ("Describe this image in one or two plain, specific sentences: who or what is in it, what they "
                   "are doing, clothing or lack of it, setting. No euphemisms, no judging, no disclaimers.")
 
+SCENE_TOKENS = 500            # cap on the scene request: a chatty model runs to any cap; parse_scene reads what came
+SCENE_MAX_TAGS = 40           # tags kept from the scene prompt, most important first
+SCENE_MESSAGES = 12           # messages up to the pictured reply that the scene request reads
+
+SCENE_PROMPT = """Write an image prompt for an anime image model: a picture of {char} at the last moment of this conversation with {user}.
+
+{char}'s look and clothing are added for you{fixed}. Don't describe {char}'s face, hair, eyes, skin, body or clothing. Write only what this moment adds:
+- what {char} is doing: pose, action, expression, where they're looking;
+- what {char} holds or touches;
+- the place, the time of day and the light;
+- the framing: close-up, upper body, cowboy shot, full body, from above, from below...
+Only {char} is in the picture. If {user} is right there with them, frame it from {user}'s point of view (pov) instead of drawing {user}.
+
+Answer with "prompt" first. "prompt": comma-separated Danbooru-style tags, most important first, at most 40, each one to four words: no sentences, no metaphors, no quality tags. "description": one plain sentence, under 30 words, saying what the picture shows. Use the conversation's own words, explicit ones included. No euphemisms, no softening, no judging, no warnings or disclaimers.
+
+{earlier}The conversation (the picture shows its last message):
+{messages}"""
+
+# Tags for a fixed look that the scene prompt drops: the character's own prompt says these (a small
+# model invents "black hair, green eyes" for a silver-haired character even when told not to).
+_COLOUR = (r"(?:black|white|silver|grey|gray|blonde?|brown|red|blue|green|purple|violet|pink|orange|yellow|aqua|"
+           r"teal|golden|gold|platinum|dark|light|pale|tan|tanned|ginger|auburn|brunette|crimson|amber|hazel)")
+LOOK_TAG = re.compile(rf"^(?:(?:very |extremely )?(?:long|short|medium)(?:[ -]length)? )?(?:{_COLOUR}[ -])+"
+                      rf"(?:and {_COLOUR} )?(?:hair|eyes|skin)$|^(?:very |extremely )?(?:long|short|medium)(?:[ -]length)? "
+                      r"hair$|^(?:female|male|woman|man|girl|boy)$", re.I)
+
+
+# A tag that ends in one of these names a garment or a fixed feature ("brown combat boots", "red hair in
+# high ponytail"): the character's and the chat's outfit's prompts say those. Tags where it's only a part
+# ("gloved hand brushing thigh", "green eyes looking down") are actions and are kept.
+LOOK_NOUNS = {
+    "hair", "ponytail", "ponytails", "twintails", "braid", "braids", "bangs", "eyes", "skin", "armor", "armour",
+    "pauldrons", "gauntlets", "greaves", "greave", "boots", "boot", "shoes", "heels", "gloves", "glove", "leotard",
+    "dress", "skirt", "shirt", "blouse", "jacket", "coat", "hoodie", "robe", "cloak", "cape", "belt", "buckle",
+    "pants", "trousers", "shorts", "jeans", "stockings", "thighhighs", "pantyhose", "socks", "lingerie", "bra",
+    "panties", "swimsuit", "bikini", "uniform", "outfit", "clothes", "clothing", "attire", "hat", "hood", "helmet",
+    "sleeves", "collar", "choker", "necklace", "earrings", "corset", "harness", "straps", "sword", "longsword"}
+STYLE_TAGS = {"anime", "anime style", "anime art style", "masterpiece", "best quality", "high quality", "high detail",
+              "highly detailed", "detailed", "8k", "4k", "hd", "danbooru tags", "solo"}
+
+
+def _norm(text: str, name: str = "") -> str:
+    text = re.sub(r"[()\[\]{}]", " ", (text or "").lower())
+    if name:
+        text = re.sub(rf"\b{re.escape(name.lower())}(?:'s)?\b", " ", text)
+    return " ".join(text.split())
+
+
+def scene_tags(text: str, fixed: Sequence[str] = (), name: str = "", limit: int = SCENE_MAX_TAGS) -> str:
+    """The scene prompt as clean tags: split on commas and lines, without what the character's and
+    outfit's prompts (``fixed``) already say: a tag found inside them, a look tag (``LOOK_TAG``), a
+    tag naming a garment or fixed feature (``LOOK_NOUNS``), the name alone, style/quality tags and
+    repeats. The first ``limit``."""
+    whole = " , ".join(_norm(f).replace(",", " , ") for f in fixed if f)
+    whole = " ".join(whole.split())
+    seen: set = set()
+    out = []
+    for t in re.split(r"[,\n]+", text or ""):
+        t = " ".join(t.split())
+        n = _norm(t, name)
+        last = re.sub(r"[^a-z-]", "", n.rsplit(" ", 1)[-1]) if n else ""
+        if (not n or n in seen or n in STYLE_TAGS or LOOK_TAG.match(n) or last in LOOK_NOUNS
+                or (whole and f" {n} " in f" {whole} ")):
+            continue
+        seen.add(n)
+        out.append(t)
+    return ", ".join(out[:limit])
+
+
+def parse_scene(text: str) -> Optional[dict]:
+    """The scene request's JSON, or as much of it as there is: a model that writes past the token
+    cap stops mid-string. Then each key's string is read up to where it stops, and a prompt cut off
+    loses its last, partial tag. None if there's no prompt at all."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("prompt"), str):
+        return data
+    out: dict = {}
+    for key in ("prompt", "description", "outfit"):
+        m = re.search(rf'"{key}"\s*:\s*"((?:[^"\\]|\\.)*)(")?', text or "")
+        if not m:
+            continue
+        raw = m.group(1).rstrip("\\")
+        try:
+            value = json.loads(f'"{raw}"')
+        except ValueError:
+            value = raw
+        if not m.group(2) and key == "prompt":
+            value = value.rsplit(",", 1)[0] if "," in value else ""
+        elif not m.group(2) and key == "outfit":
+            continue
+        out[key] = value
+    return out if out.get("prompt", "").strip() else None
+
+
+@dataclass
+class Scene:
+    """What the chat model made of a moment, for ``Chats.add_picture``."""
+    msg_id: str                     # the reply the picture shows: it goes on that message
+    prompt: str                     # tags for the image model, without the character's own prompt
+    description: str                # one plain sentence: the picture's caption in the chat
+    outfit: str = ""                # the chat's outfit (Chat.outfit) when the scene was written
+
 
 # ------------------------------------------------------------------ helpers
 def image_tokens(width: int, height: int, max_side: int) -> int:
@@ -267,6 +372,23 @@ class ChatSession:
             return None
         return self._load_character(pid)
 
+    def worn(self, char: Optional[Character] = None) -> Optional[characters.Outfit]:
+        """The outfit the character wears in this chat: the chat's pick, else (none picked, or
+        it was deleted) the character's default; None for "no outfit" or a character without."""
+        char = char if char is not None else self.character()
+        if char is None or self.chat.outfit == characters.NO_OUTFIT:
+            return None
+        return char.outfit(self.chat.outfit) or char.default()
+
+    def set_outfit(self, outfit: str) -> None:
+        """What the character wears in this chat: an outfit id, characters.NO_OUTFIT, or "" (its
+        default). ValueError for an outfit the character doesn't have."""
+        char = self.character()
+        if outfit not in ("", characters.NO_OUTFIT) and (char is None or char.outfit(outfit) is None):
+            raise ValueError(f"no outfit {outfit!r}")
+        self.chat.outfit = outfit
+        self._save()
+
     def _load_character(self, cid: str) -> Optional[Character]:
         if not cid or cid != Path(cid).name or cid.startswith("."):   # ids come from files: no paths
             return None
@@ -378,6 +500,11 @@ class ChatSession:
             about = "\n\n".join(x.strip() for x in (char.description, char.notes) if x and x.strip())
             if about:
                 system = f"{system}\n\nAbout {env.char_name}:\n{env.fill(about)}".strip()
+        worn = self.worn(char) if char and char.outfits else None
+        if worn is not None:
+            system = f"{system}\n\n{env.char_name} is wearing: {worn.name}" + (
+                f" ({worn.prompt.strip()})." if worn.prompt.strip() else ".")
+            system = system.strip()
         if env.persona:
             about = "\n\n".join(x.strip() for x in (env.persona.description, env.persona.notes) if x and x.strip())
             if about:
@@ -548,11 +675,14 @@ class ChatSession:
             raise ValueError("no reply to regenerate")
         old = msgs.pop()   # put back if the new reply fails, so a dead Ollama doesn't lose it
         try:
-            return self._generate(False, on_token, on_status)
+            new = self._generate(False, on_token, on_status)
         except BaseException:
             if not msgs or msgs[-1] is not old:
                 msgs.append(old)
             raise
+        if old.images:   # a picture of the old reply's scene: the gallery keeps the original
+            self.store.remove_images(self.cid, self.chat.id, old.images)
+        return new
 
     def prepare(self, on_status: Optional[Callable[[str], None]] = None) -> None:
         """What a send needs first: stale chunks rebuilt, captions for images now sent as words,
@@ -652,6 +782,54 @@ class ChatSession:
         if done:
             self._save()
         return done
+
+    # -------------------------------------------------------------- pictures of the scene
+    def scene(self, through: str = "") -> Scene:
+        """Ask the model what a picture of the character at reply ``through`` (default: the last
+        reply) would show. Raises ValueError if there's no reply yet or the model's answer can't be
+        used (a refusal, or not the JSON asked for) twice."""
+        env = self._env()
+        replies = [m for m in self.chat.messages if m.role == "assistant" and (not through or m.id == through)]
+        if not replies:
+            raise ValueError(f"no message {through}" if through else "Nothing to picture yet: the chat has no reply")
+        target = replies[-1]
+        upto = [m for m in self.chat.messages if num(m.id) <= num(target.id)]
+        msgs = upto[-SCENE_MESSAGES:]
+        before = [s for s in self.chat.summaries if num(s.through) < num(msgs[0].id)]
+        earlier = (f"Earlier in the conversation:\n{env.fill(before[-1].text)}\n\n" if before else "")
+        worn = self.worn(env.char)
+        fixed = characters.join_tags(env.char.prompt if env.char else "", worn.prompt if worn else "")
+        prompt = SCENE_PROMPT.format(
+            char=env.char_name, user=env.user_name, earlier=earlier, messages=self.transcript(msgs, env),
+            fixed=f" ({fixed})" if fixed else "")
+        props: Dict[str, dict] = {"prompt": {"type": "string"}, "description": {"type": "string"}}
+        schema = {"type": "object", "properties": props, "required": list(props)}
+        text, bad = "", []
+        for _ in range(2):
+            r = self._side(env, [{"role": "user", "content": prompt}], SCENE_TOKENS, format=schema)
+            text = r.text
+            data = parse_scene(text)
+            if data is None:
+                bad = ["cut off at the token cap before the prompt" if r.done_reason == "length"
+                       else "not the JSON asked for"]
+                continue
+            tags = scene_tags(data["prompt"], [fixed], env.char_name)
+            desc = _one_line(str(data.get("description") or ""))
+            bad = problems(tags) + [p for p in problems(desc) if p.startswith("refusal")]
+            if not bad:
+                return Scene(target.id, tags, desc, self.chat.outfit)
+        raise ValueError("The model didn't describe the scene (" + "; ".join(bad) + ")"
+                         + (f": {_one_line(text)[:200]}" if text.strip() else ""))
+
+    def add_picture(self, msg_id: str, path: Path, caption: str = "") -> Message:
+        """Put a picture of the scene (a gallery image) on reply ``msg_id``. LookupError if the
+        reply is gone (deleted, or regenerated: the picture would show something else)."""
+        m = self._find(msg_id)
+        ref = self.store.add_image(self.cid, self.chat.id, msg_id, path, self.cfg.image_size, str(path))
+        ref.caption = _one_line(caption)
+        m.images.append(ref)
+        self._save()
+        return m
 
     # -------------------------------------------------------------- summarising
     def transcript(self, msgs: Iterable[Message], env: _Env) -> str:

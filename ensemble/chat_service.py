@@ -7,10 +7,11 @@ announced through ``Events``.
 **Two kinds of call.**
 
 - *Model requests* (a reply, continue, regenerate, summarise, rebuild a chunk, update memory,
-  condense) are queued and run one at a time on the worker thread: Ollama serves one request at a
+  condense, describe the scene for a picture) are queued and run one at a time on the worker thread: Ollama serves one request at a
   time on this hardware anyway. A user's request goes ahead of background ones (the summary after
   a reply, the memory update when a chat goes idle). Their progress comes as events.
-- *Quick changes* (add a message, edit, delete, rename, memory edits, undo, trash) run at once on
+- *Quick changes* (add a message, edit, delete, rename, memory edits, undo, trash, put a picture
+  on a reply, change the character's outfit) run at once on
   the caller's thread. While the worker is running a request **on that chat** they raise
   ``ChatBusy`` instead of waiting: a reply can take a minute, and the window mustn't freeze.
 
@@ -43,8 +44,8 @@ quick and hand off to their own thread or loop):
 - ``chat_token`` (request, text);
 - ``chat_error`` (request, message, hint);
 - ``chat_done`` (request, outcome: done / cancelled / failed, text, result: the reply ``Message``
-  or None, the summaries added, the memory changes applied, whether a rebuild worked, or the
-  ``Condensed`` proposal);
+  or None, the summaries added, the memory changes applied, whether a rebuild worked, the
+  ``Condensed`` proposal, or a scene's ``chat_session.Scene``);
 - ``chat_notice`` (cid, chat_id, notice: a ``chat_session.Notice``);
 - ``chat_changed`` (cid, chat_id, rev, source): ``chat.json`` changed (messages, title, summaries);
 - ``memory_changed`` (cid, chat_id, source): ``memory.md`` or its log changed;
@@ -75,6 +76,7 @@ from .trash import CHAT, Entry, Trash
 
 REPLY, CONTINUE, REGENERATE = "reply", "continue", "regenerate"
 SUMMARISE, REBUILD, MEMORY, CONDENSE = "summarise", "rebuild", "memory", "condense"
+SCENE = "scene"               # what a picture of the last reply would show (chat_pictures draws it)
 REPLY_KINDS = (REPLY, CONTINUE, REGENERATE)
 IDLE_SECONDS = 180.0          # a chat this long without activity gets its memory updated
 SESSIONS = 8                  # loaded chats kept
@@ -319,6 +321,16 @@ class Chats:
                        source: str = "desktop") -> Memory:
         return self._quick(cid, chat_id, lambda s: s.apply_condense(c, force), source, touch=False)
 
+    def set_outfit(self, cid: str, chat_id: str, outfit: str, source: str = "desktop") -> None:
+        """What the character wears in this chat (``ChatSession.set_outfit``)."""
+        self._quick(cid, chat_id, lambda s: s.set_outfit(outfit), source)
+
+    def add_picture(self, cid: str, chat_id: str, msg_id: str, path: Path, caption: str = "",
+                    source: str = "desktop") -> Message:
+        """Put a picture of the scene on reply ``msg_id`` (LookupError if it's gone)."""
+        return self._quick(cid, chat_id, lambda s: s.add_picture(msg_id, path, caption), source,
+                           touch=False)
+
     def trash_chat(self, cid: str, chat_id: str, source: str = "desktop") -> Entry:
         """Move the chat to the trash; its queued requests are dropped. ChatBusy while the worker
         has it (cancel first)."""
@@ -392,6 +404,11 @@ class Chats:
     def condense(self, cid: str, chat_id: str, source: str = "desktop") -> ChatRequest:
         """Ask for a condensed memory; ``chat_done``'s result is the proposal, ``apply_condense`` it."""
         return self._request(ChatRequest(CONDENSE, cid, chat_id, source=source))
+
+    def scene(self, cid: str, chat_id: str, source: str = "desktop") -> ChatRequest:
+        """Ask the model what a picture of the last reply would show; ``chat_done``'s result is the
+        ``Scene``. ``chat_pictures.ScenePictures`` turns it into an image job."""
+        return self._request(ChatRequest(SCENE, cid, chat_id, source=source))
 
     def close(self, cid: str, chat_id: str) -> None:
         """The chat was closed or switched away from: update its memory now if it's due."""
@@ -629,6 +646,9 @@ class Chats:
                 return sess.update_memory(on_status=status)
             if req.kind == CONDENSE:
                 return sess.condense_memory()
+            if req.kind == SCENE:
+                status("scene")
+                return sess.scene()
             raise ValueError(f"unknown chat request {req.kind!r}")
         finally:
             self._notices(sess)

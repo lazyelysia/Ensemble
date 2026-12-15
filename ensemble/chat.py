@@ -525,6 +525,8 @@ class Chat:
     context: int = 0                # tokens in the last context sent + its reply (the context meter)
     calib: float = 1.0              # text tokens seen / estimated, from the last reply (chat_session)
     memory_through: str = ""         # the last message memory was updated from (by number: ids aren't reused)
+    outfit: str = ""                # what the character wears in this chat: an outfit id, characters.NO_OUTFIT,
+                                    # or "" (its default outfit); pictures of the scene draw it
 
     def add(self, role: str, content: str, **kw: Any) -> Message:
         if role not in ("user", "assistant"):
@@ -544,6 +546,7 @@ class Chat:
                 "updated": self.updated, "next_id": self.next_id,
                 "context": {"tokens": self.context, "calib": round(self.calib, 4)},
                 "memory": {"through": self.memory_through},
+                **({"outfit": self.outfit} if self.outfit else {}),
                 "messages": [m.to_json() for m in self.messages],
                 "summaries": [s.to_json() for s in self.summaries]}
 
@@ -559,6 +562,7 @@ class Chat:
                    summaries=[Summary.from_json(s) for s in d.get("summaries") or []],
                    context=int(ctx.get("tokens") or 0), calib=float(ctx.get("calib") or 1.0),
                    memory_through=str((d.get("memory") if isinstance(d.get("memory"), dict) else {}).get("through") or ""),
+                   outfit=str(d.get("outfit") or ""),
                    next_id=max([int(d.get("next_id") or 1)] + [n + 1 for n in used]))
 
 

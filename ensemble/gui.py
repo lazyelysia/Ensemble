@@ -58,6 +58,7 @@ from .engine import Engine, find_comfy_dir
 from .gui_lorapacks import PackMenu
 from .gui_phone import PhoneCard, PhoneHost
 from .server import DEFAULT_PORT
+from .chat_pictures import ScenePictures
 from .chat_service import Chats
 from .gui_characters import CharactersPage, CoverRole, draw_cover, load_cover, placeholder_cover
 from .gui_chat import ChatPage, ChatSettingsCard, SendToChatDialog
@@ -310,6 +311,9 @@ class MainWindow(QMainWindow):
         w.warning.connect(lambda m: self.statusBar().showMessage(m, 10000))
         w.error.connect(self._on_error)
         w.job_finished.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        # pictures of a chat's scene: the chat model writes the prompt, this window's engine draws it
+        self.pictures = ScenePictures(self.chats, w.runner, self.library)
+        self.chat_page.set_pictures(self.pictures)
         # the phone server, on this window's engine and library (Settings › Phone)
         self.phone = PhoneHost(self.library, w.runner, self, self.chats)
         self.phone.changed.connect(self._update_phone_chip)
@@ -2473,6 +2477,7 @@ class MainWindow(QMainWindow):
         self._set_engine("Shutting down…", theme.AMBER)
         self.phone.stop()
         self.chat_page.shutdown()
+        self.pictures.stop()
         self.chats.stop(timeout=2.0)  # a running reply stops at once; a summary may take a moment
         for loader in self.loaders:
             loader.requestInterruption()
