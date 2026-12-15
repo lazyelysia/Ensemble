@@ -2267,7 +2267,8 @@ class MemoryDialog(QDialog):
         h.addWidget(lab, 1)
         for name, tip, fn in (("edit", "Edit line", edit), ("trash", "Delete line", delete)):
             b = icon_button(name, tip, size=26, icon_size=13)
-            b.clicked.connect(fn)
+            # not connect(fn): clicked passes `checked`, which fills fn's `i=i` default (always line 0)
+            b.clicked.connect(lambda _=False, fn=fn: fn())
             h.addWidget(b, 0, Qt.AlignmentFlag.AlignTop)
         return f
 
