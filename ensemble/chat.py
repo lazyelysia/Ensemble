@@ -452,6 +452,8 @@ class ImageRef:
     file: str                       # in the chat's images/ folder
     caption: str = ""               # sent instead of the pixels once the message is old
     source: str = ""                # where it was attached from (a gallery image), for the GUI
+    w: int = 0                      # its stored size, so a chat can lay it out before it loads
+    h: int = 0                      # (0: stored before sizes were kept)
 
     def to_json(self) -> dict:
         return {k: v for k, v in dataclasses.asdict(self).items() if v or k == "file"}
@@ -482,7 +484,8 @@ class Message:
         return cls(id=str(d["id"]), role=str(d["role"]), content=str(d.get("content") or ""),
                    ts=str(d.get("ts") or ""), model=str(d.get("model") or ""), tokens=int(d.get("tokens") or 0),
                    images=[ImageRef(file=str(i["file"]), caption=str(i.get("caption") or ""),
-                                    source=str(i.get("source") or "")) for i in d.get("images") or []])
+                                    source=str(i.get("source") or ""), w=int(i.get("w") or 0),
+                                    h=int(i.get("h") or 0)) for i in d.get("images") or []])
 
 
 @dataclass
@@ -831,8 +834,9 @@ class ChatStore:
                 im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=90)
+                w, h = im.size
             _write_atomic(dest, buf.getvalue())
-            return ImageRef(file=dest.name, source=str(source or ""))
+            return ImageRef(file=dest.name, source=str(source or ""), w=w, h=h)
 
     def remove_images(self, cid: str, chat_id: str, refs: List[ImageRef]) -> None:
         """Delete the stored copies of a deleted message's images (missing ones are skipped)."""

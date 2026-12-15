@@ -50,8 +50,9 @@ from .widgets import ElidedLabel, Switch, button, field, hline, icon_button, lab
 
 Key = Tuple[str, str]
 MAX_BUBBLE = 680          # widest a message bubble gets
-THUMB_H = 150             # attached images in the transcript: height, and at most THUMB_W wide
-THUMB_W = 220
+IMAGE_W, IMAGE_H = 400, 340   # a message's lone picture: at most this, in its own shape
+IMAGE_ROW_H = 180             # several: rows of this height, as many to a row as fit
+IMAGE_GAP = 6
 STATUS_TEXT = {"generating": "{name} is replying", "summarising": "Summarising earlier messages…",
                "captioning": "Describing images…", "rebuilding": "Rebuilding a summary…",
                "merging": "Merging old summaries…", "memory": "Updating memory…",
@@ -149,7 +150,7 @@ def gone_avatar(w: int, h: int, radius: float = 8.0) -> QPixmap:
 _THUMBS: Dict[tuple, QPixmap] = {}
 
 
-def thumb(path: Path, max_w: int = THUMB_W, max_h: int = THUMB_H) -> Optional[QPixmap]:
+def thumb(path: Path, max_w: int, max_h: int) -> Optional[QPixmap]:
     try:
         mtime = path.stat().st_mtime
     except OSError:
@@ -169,6 +170,35 @@ def thumb(path: Path, max_w: int = THUMB_W, max_h: int = THUMB_H) -> Optional[QP
         pm.setDevicePixelRatio(2.0)
         _THUMBS[key] = pm
     return _THUMBS[key]
+
+
+_PICTURES: Dict[tuple, Tuple[QPixmap, QSize]] = {}
+
+
+def picture(path: Path, max_w: int, max_h: int) -> Optional[Tuple[QPixmap, QSize]]:
+    """A picture for the transcript: the size it's shown at (its own shape, fit in max_w × max_h,
+    never enlarged) and its pixels at up to twice that, so it stays sharp on a HiDPI screen."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None
+    key = (str(path), mtime, max_w, max_h)
+    if key not in _PICTURES:
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        img = reader.read()
+        if img.isNull():
+            return None
+        shown = img.size()
+        if shown.width() > max_w or shown.height() > max_h:
+            shown = shown.scaled(max_w, max_h, Qt.AspectRatioMode.KeepAspectRatio)
+        shown = QSize(max(1, shown.width()), max(1, shown.height()))
+        if img.width() > shown.width() * 2:
+            img = img.scaled(shown * 2, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        if len(_PICTURES) >= 96:   # a long chat's pictures: drop the oldest
+            del _PICTURES[next(iter(_PICTURES))]
+        _PICTURES[key] = (QPixmap.fromImage(img), shown)
+    return _PICTURES[key]
 
 
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
@@ -514,38 +544,138 @@ class Attachment:
 
 
 # ====================================================================== transcript rows
-class Bubble(QFrame):
-    image_clicked = Signal(str)
+class ImageBubble(QWidget):
+    """A message's picture as a bubble of its own, the picture's shape with rounded corners (as a
+    messaging app shows a sent picture). Click, or Enter when focused, to open it."""
+    clicked = Signal(str)
+    RADIUS = 12.0
 
-    def __init__(self, mine: bool, text: str, images: Sequence[Tuple[Path, str]] = (), pending: bool = False) -> None:
+    def __init__(self, path: Path, caption: str, max_w: int, max_h: int) -> None:
+        super().__init__()
+        self.path = path
+        got = picture(path, max_w, max_h)
+        self.pm = got[0] if got else None
+        self.natural = got[1] if got else QSize(min(max_w, 220), min(max_h, 160))
+        self._hover = self._keyboard = False
+        self.setToolTip(caption or path.name)
+        self.setAccessibleName("Open attached image")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.setFixedSize(self.natural)
+
+    def paintEvent(self, _e) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        shape = QPainterPath()
+        shape.addRoundedRect(r, self.RADIUS, self.RADIUS)
+        if self.pm is not None:
+            p.setClipPath(shape)
+            p.drawPixmap(self.rect(), self.pm)
+            p.setClipping(False)
+        else:
+            p.fillPath(shape, QColor(theme.PANEL))
+            p.setPen(QColor(theme.MUTED))
+            p.setFont(theme.font(12))
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "image missing")
+        ring = self._keyboard and self.hasFocus()   # tabbed to: the accent ring, as buttons have
+        p.setPen(QPen(QColor(theme.ACCENT if ring else theme.RAISED_BORDER if self._hover else theme.CARD_BORDER),
+                      1.5 if ring else 1))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(shape)
+        p.end()
+
+    def mouseReleaseEvent(self, e) -> None:
+        if e.button() == Qt.MouseButton.LeftButton and self.rect().contains(e.position().toPoint()):
+            self.clicked.emit(str(self.path))
+        super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e) -> None:
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
+            self.clicked.emit(str(self.path))
+            return
+        super().keyPressEvent(e)
+
+    def enterEvent(self, e) -> None:
+        self._hover = True
+        self.update()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e) -> None:
+        self._hover = False
+        self.update()
+        super().leaveEvent(e)
+
+    def focusInEvent(self, e) -> None:
+        self._keyboard = e.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason)
+        self.update()
+        super().focusInEvent(e)
+
+    def focusOutEvent(self, e) -> None:
+        self.update()
+        super().focusOutEvent(e)
+
+
+class Pictures(QWidget):
+    """A message's pictures, under its text: a lone one large, several in rows of one height (as
+    many to a row as fit). Each keeps its own shape; a row too wide for the window shrinks."""
+    clicked = Signal(str)
+
+    def __init__(self, images: Sequence[Tuple[Path, str]], right: bool) -> None:
+        super().__init__()
+        self.right = right
+        lone = len(images) == 1
+        self.pics: List[ImageBubble] = []
+        for path, caption in images:
+            pic = ImageBubble(path, caption, IMAGE_W, IMAGE_H if lone else IMAGE_ROW_H)
+            pic.setParent(self)
+            pic.clicked.connect(self.clicked)
+            self.pics.append(pic)
+        self.arrange(MAX_BUBBLE)
+
+    def arrange(self, max_w: int) -> int:
+        """Lay the pictures out at most ``max_w`` wide; returns the width they take."""
+        if len(self.pics) == 1:
+            want = [self.pics[0].natural]
+        else:   # each at the row height, its width from its shape
+            want = [QSize(max(1, round(p.natural.width() * IMAGE_ROW_H / p.natural.height())), IMAGE_ROW_H)
+                    for p in self.pics]
+        rows: List[List[Tuple[ImageBubble, QSize]]] = [[]]
+        used = 0
+        for pic, s in zip(self.pics, want):
+            if rows[-1] and used + IMAGE_GAP + s.width() > max_w:
+                rows.append([])
+                used = 0
+            used += (IMAGE_GAP if rows[-1] else 0) + s.width()
+            rows[-1].append((pic, s))
+        laid = []
+        for row in rows:
+            gaps = IMAGE_GAP * (len(row) - 1)
+            total = sum(s.width() for _p, s in row)
+            k = min(1.0, (max_w - gaps) / total) if total and max_w > gaps else 1.0
+            sized = [(p, QSize(max(1, round(s.width() * k)), max(1, round(s.height() * k)))) for p, s in row]
+            laid.append((sized, sum(s.width() for _p, s in sized) + gaps))
+        width = max(w for _r, w in laid)
+        y = 0
+        for sized, w in laid:
+            x = width - w if self.right else 0
+            for pic, s in sized:
+                pic.setFixedSize(s)
+                pic.move(x, y)
+                x += s.width() + IMAGE_GAP
+            y += max(s.height() for _p, s in sized) + IMAGE_GAP
+        self.setFixedSize(width, y - IMAGE_GAP)
+        return width
+
+
+class Bubble(QFrame):
+    def __init__(self, mine: bool, text: str, pending: bool = False) -> None:
         super().__init__()
         self.setObjectName("bubblePending" if pending else "bubbleMe" if mine else "bubbleThem")
         v = QVBoxLayout(self)
         v.setContentsMargins(14, 10, 14, 10)
         v.setSpacing(10)
-        self._images_w = 0
-        if images:
-            row = QHBoxLayout()
-            row.setSpacing(8)
-            for path, caption in images:
-                b = QToolButton()
-                pm = thumb(path)
-                if pm is not None:
-                    b.setIcon(pm)
-                    size = pm.size() / pm.devicePixelRatio()
-                    b.setIconSize(size)
-                    b.setFixedSize(size.width() + 4, size.height() + 4)
-                else:
-                    b.setText("image missing")
-                    b.setFixedSize(THUMB_W, 40)
-                b.setToolTip(caption or path.name)
-                b.setAccessibleName("Open attached image")
-                b.setCursor(Qt.CursorShape.PointingHandCursor)
-                b.clicked.connect(lambda _=False, p=str(path): self.image_clicked.emit(p))
-                row.addWidget(b)
-                self._images_w += b.width() + 8
-            row.addStretch(1)
-            v.addLayout(row)
         self.text = QLabel()
         self.text.setWordWrap(True)
         self.text.setTextFormat(Qt.TextFormat.RichText)
@@ -564,7 +694,7 @@ class Bubble(QFrame):
     def natural(self) -> int:
         fm = QFontMetrics(self.text.font())
         widest = max((fm.horizontalAdvance(line) for line in self.raw.split("\n")), default=0)
-        return max(widest + 12, self._images_w, 40) + 30
+        return max(widest + 12, 40) + 30
 
 
 class MessageRow(Row):
@@ -582,6 +712,7 @@ class MessageRow(Row):
         self.mid = m.id
         self.mine = m.role == "user"
         self.bubble: Optional[Bubble] = None
+        self.pictures: Optional[Pictures] = None
         self.editor: Optional[QPlainTextEdit] = None
         self.tools: List[QWidget] = []
         outer = QHBoxLayout(self)
@@ -613,10 +744,11 @@ class MessageRow(Row):
                 row.addWidget(resend)
             cv.addLayout(row)
         else:
-            self.bubble = Bubble(self.mine, m.content, images, pending=pending)
-            self.bubble.image_clicked.connect(self.image_clicked)
+            self.bubble = Bubble(self.mine, m.content, pending=pending)
             if stream:
                 self.bubble.set_text(m.content, caret=True)
+            # a message that's only pictures has no text bubble, just theirs
+            self.bubble.setVisible(bool(m.content) or stream or pending or not images)
             # A row with a stretch, not an alignment flag: an aligned widget gets its size-hint width
             # but the column's height-for-width is worked out at the full width, so a wrapped bubble
             # narrower than its column was cut off. _fit gives the bubble a fixed width.
@@ -629,6 +761,20 @@ class MessageRow(Row):
             if not self.mine:
                 brow.addStretch(1)
             cv.addLayout(brow)
+            if images:
+                # each picture a bubble of its own under the text, in the picture's own shape
+                self.pictures = Pictures(images, right=self.mine)
+                self.pictures.clicked.connect(self.image_clicked)
+                irow = QHBoxLayout()
+                irow.setContentsMargins(0, 0, 0, 0)
+                if self.mine:
+                    irow.addStretch(1)
+                irow.addWidget(self.pictures)
+                if not self.mine:
+                    irow.addStretch(1)
+                if not self.bubble.isHidden():
+                    cv.addSpacing(2)
+                cv.addLayout(irow)
             meta = QHBoxLayout()
             meta.setSpacing(2)
             self.meta = label("", 11, "accent" if stream else "muted")
@@ -704,6 +850,10 @@ class MessageRow(Row):
         else:
             w = min(widest, self.bubble.natural())
             self.bubble.setFixedWidth(w)
+            if self.bubble.isHidden():
+                w = 0
+            if self.pictures is not None:
+                w = max(w, self.pictures.arrange(widest))
             self.col.setFixedWidth(min(widest, max(w, self._meta_min)))
         self.fit_height()
 

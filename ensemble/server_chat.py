@@ -57,6 +57,9 @@ carries ``chat``: busy, waiting, requests.
 A chat (GET) also has ``outfit`` (as stored), ``worn`` (the outfit id it resolves to, or null),
 ``outfits`` ([{id, name, usual}]: the character's) and ``pictures`` ([{request_id, stage}]: on
 their way; stage scene, queued or drawing).
+
+A message's ``images`` are [{file, caption, image: gallery id or null, w, h}]; w and h are the
+stored picture's size, missing on pictures stored before sizes were kept.
 """
 
 from __future__ import annotations
@@ -126,8 +129,8 @@ def usage_json(u: Usage) -> dict:
 def message_json(m: Message, image_id: Callable[[str], Optional[str]]) -> dict:
     d = m.to_json()
     if m.images:   # where an image came from is a path on this PC: the phone gets its gallery id
-        d["images"] = [{"file": i.file, "caption": i.caption, "image": image_id(i.source) if i.source else None}
-                       for i in m.images]
+        d["images"] = [{"file": i.file, "caption": i.caption, "image": image_id(i.source) if i.source else None,
+                        **({"w": i.w, "h": i.h} if i.w and i.h else {})} for i in m.images]
     return d
 
 
