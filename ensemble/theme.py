@@ -107,6 +107,12 @@ ICONS = {
     "external": '<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
     "trash": '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
     "shirt": '<path d="M9 3a3 3 0 0 0 6 0l5 2.5-1.5 4.5H16v11H8V10H5.5L4 5.5z"/>',
+    "chat": '<path d="M20 12a8 8 0 0 1-11.6 7.1L4 20l1-4A8 8 0 1 1 20 12z"/>',
+    "bookmark": '<path d="M6 3h12v18l-6-4-6 4z"/>',
+    "clip": '<path d="M20 12l-8.5 8.5a5 5 0 0 1-7-7L13 5a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 8"/>',
+    "stop": '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/>',
+    "send": '<path d="M5 12h14M13 6l6 6-6 6"/>',
+    "pin": '<path d="M12 17v5M8 3h8l-1 6 3 4H6l3-4z"/>',
 }
 
 
@@ -341,6 +347,47 @@ QMenu::right-arrow { image: url("@ASSETS/chevron-right.svg"); width: 14px; heigh
 QMenu::separator { height: 1px; background: #262e39; margin: 5px 8px; }
 
 QMessageBox { background: @PANEL; }
+
+QFrame#chatChars { background: #0e1216; border: none; border-right: 1px solid @LINE; }
+QFrame#chatList { background: #11151b; border: none; border-right: 1px solid @LINE; }
+QFrame#chatHeader { background: @BG; border: none; border-bottom: 1px solid @LINE; }
+QFrame#composer { background: @BG; border: none; border-top: 1px solid @LINE; }
+QFrame#chatRow { background: transparent; border: 1px solid transparent; border-radius: 10px; }
+QFrame#chatRow:hover { background: #151a21; }
+QFrame#chatRow[current="true"] { background: rgba(45, 212, 191, 26); border-color: rgba(45, 212, 191, 77); }
+QFrame#bubbleThem { background: @CARD; border: 1px solid @CARD_BORDER; border-radius: 14px; border-top-left-radius: 4px; }
+QFrame#bubbleMe { background: #13302c; border: 1px solid #1f4a43; border-radius: 14px; border-top-right-radius: 4px; }
+QFrame#bubblePending { background: transparent; border: 1px dashed #1f4a43; border-radius: 14px; border-top-right-radius: 4px; }
+QFrame#summaryBox { background: @INPUT; border: 1px dashed @RAISED_BORDER; border-radius: 12px; }
+QFrame#banner { background: @INPUT; border: 1px solid @INPUT_BORDER; border-radius: 12px; }
+QFrame#banner[kind="error"] { background: #1d1517; border-color: #4a2a2e; }
+QFrame#banner[kind="warn"] { background: rgba(251, 191, 36, 15); border-color: rgba(251, 191, 36, 64); }
+QFrame#banner QLabel { color: @TEXT_BODY; }
+QFrame#banner[kind="error"] QLabel { color: #fecaca; }
+QFrame#banner[kind="warn"] QLabel { color: #fde68a; }
+QLabel#command { background: @BG; border: 1px solid @INPUT_BORDER; border-radius: 8px; padding: 6px 10px; color: @TEXT; }
+QLabel#pill { color: @TEXT3; border: 1px solid @CARD_BORDER; border-radius: 12px; padding: 3px 10px; }
+QPushButton#pill { color: @TEXT3; background: transparent; border: 1px solid @CARD_BORDER; border-radius: 12px;
+    padding: 0 10px; min-height: 24px; font-size: 12px; font-weight: 500; }
+QPushButton#pill:hover { color: @TEXT_STRONG; background: #151a21; }
+QPushButton#divider { color: @TEXT2; background: transparent; border: none; padding: 4px 6px; min-height: 0; font-size: 12px; }
+QPushButton#divider:hover { color: @TEXT_STRONG; }
+QTextEdit#composerEdit { background: @INPUT; color: @TEXT; border: 1px solid @INPUT_BORDER; border-radius: 12px;
+    padding: 4px 6px; selection-background-color: rgba(45, 212, 191, 89); selection-color: @TEXT; }
+QTextEdit#composerEdit:focus { border-color: @ACCENT; }
+QTextEdit#composerEdit:disabled { color: @DISABLED; border-color: #1f2630; }
+QFrame#attachment { background: @CARD; border: 1px solid @RAISED_BORDER; border-radius: 8px; }
+QFrame#memLine { background: @PANEL; border: 1px solid #222a35; border-radius: 10px; }
+QFrame#memLine[added="true"] { border-color: rgba(45, 212, 191, 90); }
+QFrame#memChange { background: transparent; border: none; border-bottom: 1px solid @DIVIDER; }
+QFrame#pickRow { background: transparent; border: 1px solid transparent; border-radius: 10px; }
+QFrame#pickRow:hover { background: @CARD; }
+QFrame#pickRow[current="true"] { background: rgba(45, 212, 191, 26); border-color: rgba(45, 212, 191, 77); }
+QTreeWidget#chatTrash { background: transparent; color: @TEXT; border: none; outline: none; }
+QTreeWidget#chatTrash::item { padding: 8px 4px; border-bottom: 1px solid @DIVIDER; }
+QTreeWidget#chatTrash::item:hover { background: #12161c; }
+QTreeWidget#chatTrash::item:selected { background: rgba(45, 212, 191, 26); color: @TEXT; }
+QHeaderView::section { background: transparent; color: @MUTED; border: none; padding: 4px; font-weight: 600; font-size: 11px; }
 """
 
 

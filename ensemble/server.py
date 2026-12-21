@@ -50,6 +50,7 @@ and answers 412 with the current version when it changed meanwhile.
     POST /api/v1/trash/restore            {"names": [...]} -> {"restored": [{"name", "image"}]}
     DELETE /api/v1/trash/{name}           for good; DELETE /api/v1/trash empties it (?older_than_days=)
     GET  /api/v1/events                   WebSocket of JSON events (see ``Broadcaster``); starts with "hello"
+    .../chat, chats, characters/{id}/chat(s)  character chat, when the hub has chats (see ``server_chat``)
 """
 
 from __future__ import annotations
@@ -78,6 +79,7 @@ from .service import (CACHE_DIR, CONFIG_FIELDS, IMAGE_SUFFIXES, Conflict, Cursor
                       JobRunner, Library, RefineJob, RequestError, character_from_json, character_rev, config_changes,
                       describe_job, job_from_request, loaded_settings, pack_from_json)
 from .settings import PROJECT_DIR, Settings, effective_settings, load_settings
+from .trash import IMAGE
 
 API_VERSION = 1
 DEFAULT_PORT = 8765
@@ -243,12 +245,16 @@ class Pairing:
 # ====================================================================== the hub
 class Hub:
     """What the server serves: the library, the image index and (when there is one) the job
-    runner, plus the engine's state and name lists as its events report them."""
+    runner and the chats (``chat_service.Chats``), plus the engine's state and name lists as its
+    events report them."""
 
-    def __init__(self, library: Library, index: ImageIndex, runner: Optional[JobRunner] = None) -> None:
+    def __init__(self, library: Library, index: ImageIndex, runner: Optional[JobRunner] = None,
+                 chats: Any = None, pictures: Any = None) -> None:
         self.library = library
         self.index = index
         self.runner = runner
+        self.chats = chats
+        self.pictures = pictures      # chat_pictures.ScenePictures: pictures of a chat's scene
         # a runner already started (the window's) has its state; one not started yet will be
         self.engine_state = "none" if runner is None else ("starting" if runner.state == "idle" else runner.state)
         self.engine_error = runner.error if runner is not None else ""
@@ -386,7 +392,8 @@ class Broadcaster:
     value, max, status) · job_finished (job_id, outcome, message) · job_image (job_id, image: id) ·
     job_error (job_id, message) · image_added (entry, seq) · image_removed (id, sha256, seq) ·
     character_changed (id, rev or null when deleted) · pack_changed (id, deleted) · config_changed ·
-    models_changed · trash_changed.
+    models_changed · trash_changed. With chats, hello carries ``chat`` and the chat events come too
+    (``server_chat.ChatEvents``).
     """
 
     QUEUE = 500  # messages a client may lag behind
@@ -405,6 +412,16 @@ class Broadcaster:
             self._unsubscribe.append(self.hub.runner.events.subscribe(self._on_runner))
         self._unsubscribe.append(self.hub.library.events.subscribe(self._on_library))
         self._unsubscribe.append(self.hub.index.events.subscribe(self._on_index))
+        if self.hub.chats is not None:
+            from .server_chat import ChatEvents
+            chat_events = ChatEvents(self, self._image_id)
+            self._unsubscribe.append(self.hub.chats.events.subscribe(chat_events.on))
+
+    def _image_id(self, path: str) -> Optional[str]:
+        try:
+            return self.hub.index.image_id(Path(path))
+        except (OSError, ValueError):
+            return None
 
     def stop(self) -> None:
         for fn in self._unsubscribe:
@@ -412,8 +429,12 @@ class Broadcaster:
         self._unsubscribe.clear()
 
     def hello(self) -> dict:
-        return {"type": "hello", "api": API_VERSION, "engine": self.hub.engine_state, "cursor": self.hub.index.cursor,
-                "jobs": self.hub.jobs_json(), "busy": self.hub.busy, "waiting": self.hub.waiting}
+        msg = {"type": "hello", "api": API_VERSION, "engine": self.hub.engine_state, "cursor": self.hub.index.cursor,
+               "jobs": self.hub.jobs_json(), "busy": self.hub.busy, "waiting": self.hub.waiting}
+        if self.hub.chats is not None:
+            from .server_chat import state_json
+            msg["chat"] = state_json(self.hub.chats)
+        return msg
 
     def send(self, msg: dict) -> None:
         """From any thread."""
@@ -710,7 +731,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
     # ------------------------------------------------------------------ trash
     def trash_entries():
         out = []
-        for e in hub.library.trash.entries():
+        for e in hub.library.trash.entries(IMAGE):  # images only: chats come with phone chat
             original = hub.index.image_id(e.original) if e.original else None
             out.append({"name": e.path.name, "original": original, "deleted": e.deleted, "size": e.size})
         return out
@@ -893,7 +914,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
         if not isinstance(names, list) or not names or not all(isinstance(n, str) for n in names):
             return error(400, "names must be a list of trash names")
         wanted = set(names)
-        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name in wanted]
+        entries = [e for e in await blocking(hub.library.trash.entries, IMAGE) if e.path.name in wanted]
         if not entries:
             return error(404, "none of those are in the trash")
         back = await write(hub.library.restore, entries, source=source(request))
@@ -902,7 +923,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
 
     async def delete_trashed(request):
         name = request.match_info["name"]
-        entries = [e for e in await blocking(hub.library.trash.entries) if e.path.name == name]
+        entries = [e for e in await blocking(hub.library.trash.entries, IMAGE) if e.path.name == name]
         if not entries:
             return error(404, f"no trashed image {name!r}")
         gone = await write(hub.library.delete_forever, entries, source=source(request))
@@ -916,7 +937,7 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
             return error(400, "older_than_days must be a number")
         if older is not None and (older < 0 or older != older):
             return error(400, "older_than_days must be 0 or more")
-        gone = await write(hub.library.empty_trash, older, source=source(request))
+        gone = await write(hub.library.empty_trash, older, source=source(request), kind=IMAGE)
         return web.json_response({"deleted": [e.path.name for e in gone], "freed": sum(e.size for e in gone)})
 
     # ------------------------------------------------------------------ jobs
@@ -986,7 +1007,8 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
             broadcaster.clients.discard(c)
             await c.ws.close(code=1001, message=b"server shutting down")
 
-    app = web.Application(middlewares=[guard], client_max_size=1 << 20)
+    # 16 MiB: a chat message may carry photos from the phone (base64); everything else is small
+    app = web.Application(middlewares=[guard], client_max_size=16 << 20)
     app["broadcaster"] = broadcaster
     app.on_startup.append(on_startup)
     app.on_shutdown.append(on_shutdown)
@@ -1026,6 +1048,11 @@ def build_app(hub: Hub, devices: Devices, pairing: Pairing, on_paired: Optional[
     app.router.add_post(f"{v}/trash/restore", restore_trash)
     app.router.add_delete(f"{v}/trash", empty_trash)
     app.router.add_delete(f"{v}/trash/{{name}}", delete_trashed)
+    from types import SimpleNamespace
+
+    from . import server_chat
+    server_chat.add_routes(app, hub, SimpleNamespace(error=error, blocking=blocking, body_json=body_json, source=source,
+                                                     if_match=if_match, width_param=width_param, make_thumb=make_thumb))
     return app
 
 
@@ -1256,7 +1283,12 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
     index = ImageIndex(library)
     runner = JobRunner(Engine(find_comfy_dir(comfy_dir, settings().comfy_dir), verbose=verbose,
                               fast_disk=fast_disk or bool(settings().fast_disk)))
-    hub = Hub(library, index, runner)
+    from .chat_service import Chats
+    chats = Chats.for_library(library)
+    chats.make_room = runner.make_room  # the chat model didn't fit: unload the image model
+    from .chat_pictures import ScenePictures
+    pictures = ScenePictures(chats, runner, library)
+    hub = Hub(library, index, runner, chats, pictures)
     runner.events.subscribe(lambda ev: ev["type"] == "status" and logging.info("%s", ev["text"]))
     engine_thread = threading.Thread(target=runner.run, name="engine", daemon=True)
     engine_thread.start()
@@ -1323,6 +1355,8 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
         print()
     logging.info("shutting down")
     server.stop()
+    pictures.stop()
+    chats.stop(timeout=5.0)
     runner.stop()
     engine_thread.join(60)
     return 0 if hub.engine_state != "failed" else 1

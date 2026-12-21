@@ -7,8 +7,8 @@
     ./generate.py -i output/picture.png           # upscale + refine an existing image
     ./generate.py "rooftop at dawn" -C nyx        # with a character's base prompt and LoRAs
     ./generate.py "rooftop at dawn" -C nyx --outfit casual   # ... wearing one of its outfits
-    ./generate.py --list trash                    # the GUI's Recently deleted images and their size
-    ./generate.py --empty-trash --older-than 30   # delete images trashed over 30 days ago for good
+    ./generate.py --list trash                    # the trashed images and chats and their size
+    ./generate.py --empty-trash --older-than 30   # delete what was trashed over 30 days ago for good
     ./generate.py --serve                         # run headless for the phone app (LAN, HTTPS, paired devices; ./run-headless.sh)
 
 Settings come from the workflow JSON, then the config file (config.ini, see
@@ -113,11 +113,11 @@ def main() -> int:
 
     ap.add_argument("--list", choices=sorted(LISTABLE), help="list available names and exit")
 
-    t = ap.add_argument_group("trash (the GUI's Recently deleted page; no ComfyUI load)")
+    t = ap.add_argument_group("trash (the GUI's Recently deleted page: images and chats; no ComfyUI load)")
     t.add_argument("--empty-trash", action="store_true",
-                   help="delete the images in the trash for good, after asking")
+                   help="delete the images and chats in the trash for good, after asking")
     t.add_argument("--older-than", type=float, metavar="DAYS",
-                   help="with --empty-trash or --list trash: only images trashed more than DAYS days ago")
+                   help="with --empty-trash or --list trash: only what was trashed more than DAYS days ago")
     t.add_argument("-y", "--yes", action="store_true", help="with --empty-trash: don't ask")
     s = ap.add_argument_group("phone server (see ensemble/server.py)")
     s.add_argument("--serve", action="store_true",
@@ -349,7 +349,7 @@ def _trash_command(a) -> int:
         cutoff = time.time() - a.older_than * 86400
         entries = [e for e in entries if e.deleted < cutoff]
     n, size = len(entries), trash.human_size(sum(e.size for e in entries))
-    what = f"{n} image{'s' if n != 1 else ''}"
+    what = _trash_count(entries)
     scope = f" trashed over {a.older_than:g} days ago" if a.older_than is not None else ""
 
     if not entries:
@@ -359,7 +359,12 @@ def _trash_command(a) -> int:
         width = max(len(e.path.name) for e in entries)
         now = time.time()
         for e in entries:
-            where = _short(e.original.parent) if e.original else "(original folder unknown)"
+            if e.kind == trash.CHAT:
+                where = (f"chat with {e.character or '(unknown character)'} · "
+                         f"{(repr(e.title) if e.title else '(untitled)')} · "
+                         f"{e.messages} message{'s' if e.messages != 1 else ''}")
+            else:
+                where = _short(e.original.parent) if e.original else "(original folder unknown)"
             print(f"{e.path.name:<{width}}  {trash.human_size(e.size):>9}  {trash.ago(e.deleted, now):>8}  {where}")
         print(f"{what}{scope} · {size} · {_short(tr.folder)}")
         return 0
@@ -378,11 +383,21 @@ def _trash_command(a) -> int:
             return 0
     gone = tr.delete(entries)
     freed = trash.human_size(sum(e.size for e in gone))
-    print(f"Deleted {len(gone)} image{'s' if len(gone) != 1 else ''} for good, freed {freed}.")
+    print(f"Deleted {_trash_count(gone)} for good, freed {freed}.")
     if len(gone) < n:
         print(f"error: {n - len(gone)} couldn't be deleted", file=sys.stderr)
         return 1
     return 0
+
+
+def _trash_count(entries) -> str:
+    """``3 images, 1 chat`` style (images alone when there are no chats)."""
+    chats = sum(1 for e in entries if e.kind == trash.CHAT)
+    images = len(entries) - chats
+    parts = [f"{images} image{'s' if images != 1 else ''}"] if images or not chats else []
+    if chats:
+        parts.append(f"{chats} chat{'s' if chats != 1 else ''}")
+    return ", ".join(parts)
 
 
 def _short(path: Path) -> str:
