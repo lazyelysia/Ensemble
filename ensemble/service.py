@@ -230,6 +230,9 @@ def describe_job(job: Job) -> Tuple[str, str]:
     return title, f"{seeds} · {s.width}×{s.height}" if s.width and s.height else seeds
 
 
+_UNLOAD = object()  # what _next returns when unload_models() was asked
+
+
 class JobRunner:
     """Owns the Engine. ``run()`` (on a thread of its own) starts ComfyUI, then runs queued jobs
     until ``stop()``. Every other method may be called from any thread.
@@ -238,7 +241,8 @@ class JobRunner:
     ``state`` (busy, waiting), ``job_queued`` (job), ``jobs_dropped`` (jobs: cancelled before they
     started), ``job_started`` (job), ``status`` (text), ``progress`` (value, max; max 0 = busy),
     ``image_saved`` (path, image: PIL, job), ``warning`` (message, job or None), ``error`` (message,
-    details, job or None), ``job_finished`` (job, outcome: done / cancelled / failed, message).
+    details, job or None), ``job_finished`` (job, outcome: done / cancelled / failed, message),
+    ``models_unloaded`` (ok, message: after ``unload_models``).
     """
 
     def __init__(self, engine: Engine) -> None:
@@ -258,6 +262,8 @@ class JobRunner:
         self._cancelled: set = set()       # ids cancelled one by one
         self._current: Optional[Job] = None
         self._stopping = False
+        self._unload = False               # unload_models() asked: done once no job is running
+        self._unload_note = ""             # what models_unloaded's message adds (why it was unloaded)
         self._label = ""
         self._node = ""
 
@@ -315,6 +321,38 @@ class JobRunner:
             out = [(self._current, True)] if self._current is not None else []
             return out + [(j, False) for j in self._pending]
 
+    def unload_models(self, note: str = "") -> None:
+        """Free the image models from VRAM and RAM. Runs on the runner thread as soon as no job is
+        running (after the current one, before the next); the next job loads them again. Emits
+        ``models_unloaded``; ``note`` (why) goes on the end of its message."""
+        with self._cond:
+            self._unload = True
+            self._unload_note = note
+            self._cond.notify()
+
+    def make_room(self, timeout: float = 600.0) -> bool:
+        """For the chat model when it didn't fit in GPU memory: unload the image model and wait until
+        that's done (after the running job, if there is one). False if no image model was loaded, or
+        it didn't happen within ``timeout``. Blocks: call it from the chat worker, not the window."""
+        if self.state != "ready" or not self.engine.models_loaded():
+            return False
+        done, ok = threading.Event(), []
+
+        def on(ev: Event) -> None:
+            if ev["type"] == "models_unloaded":
+                ok.append(ev["ok"])
+                done.set()
+        unsubscribe = self.events.subscribe(on)
+        try:
+            self.unload_models("to make room for the chat model")
+            end = time.monotonic() + timeout
+            while not done.wait(0.5):
+                if self._stopping or time.monotonic() > end:
+                    return False
+            return ok[0]
+        finally:
+            unsubscribe()
+
     def stop(self) -> None:
         self.cancel()
         with self._cond:
@@ -349,10 +387,13 @@ class JobRunner:
     # ---------------------------------------------------------- runner thread
     def _next(self) -> Optional[Job]:
         with self._cond:
-            while not self._pending and not self._stopping:
+            while not self._pending and not self._stopping and not self._unload:
                 self._cond.wait()
             if self._stopping:
                 return None
+            if self._unload:
+                self._unload = False
+                return _UNLOAD
             job = self._pending.popleft()
             if self._is_cancelled(job):
                 return job  # skipped by the caller
@@ -384,6 +425,9 @@ class JobRunner:
                 job = self._next()
                 if job is None:
                     break
+                if job is _UNLOAD:
+                    self._unload_models()
+                    continue
                 if self._current is not job:
                     self._forget(job)
                     continue
@@ -413,6 +457,17 @@ class JobRunner:
                         self.events.emit("state", busy=False, waiting=len(self._pending))
         finally:
             self.engine.shutdown()
+
+    def _unload_models(self) -> None:
+        try:
+            self.engine.unload_models()
+        except Exception as ex:
+            logging.exception("unloading the models failed")
+            msg = f"Could not unload the image model: {type(ex).__name__}: {ex}"
+            self.events.emit("models_unloaded", ok=False, message=msg)
+            return
+        note, self._unload_note = self._unload_note, ""
+        self.events.emit("models_unloaded", ok=True, message=f"Image model unloaded {note}".strip())
 
     def _forget(self, job: Job) -> None:
         with self._cond:

@@ -192,6 +192,28 @@ class Engine:
         # ctypes callback into an already torn-down Python and segfaults.
         atexit.register(self.shutdown)
 
+    def models_loaded(self) -> bool:
+        """True while ComfyUI holds a model in GPU memory (it keeps them between jobs)."""
+        if not self._started:
+            return False
+        import comfy.model_management as mm
+        return bool(mm.current_loaded_models)
+
+    def unload_models(self) -> None:
+        """Free the loaded models from VRAM and the node cache from RAM, as ComfyUI's ``/free`` does,
+        without stopping ComfyUI: the next job loads them again. Only call it between jobs."""
+        if not self._started:
+            return
+        import gc
+        import comfy.model_management as mm
+
+        self._executor.reset()
+        self._captured.clear()
+        self._inputs.clear()
+        mm.unload_all_models()
+        gc.collect()
+        mm.soft_empty_cache()
+
     def shutdown(self) -> None:
         """Unload models and release GPU memory. Called automatically at exit."""
         if not self._started:

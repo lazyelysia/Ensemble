@@ -54,6 +54,9 @@ slower first load on a slow disk.
 - The form edits `config.ini` directly and keeps its comments, so the command line always uses what the app
   shows. Edits made to the file elsewhere show up in the app.
 - Jobs queue up while one runs. Esc cancels.
+- The ☰ menu's **Unload image model** and **Unload chat model** free GPU memory. The next job or chat
+  message loads the model again. When the chat model doesn't fit in GPU memory beside the image model, the
+  image model is unloaded for it on its own.
 - **Use settings** on an image copies its prompt, seed, model, LoRAs and character back into the form.
 - Deleted images go to a trash folder. **Recently deleted** (Ctrl+4) restores them or deletes them for good.
 

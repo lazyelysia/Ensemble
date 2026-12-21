@@ -1285,6 +1285,7 @@ def serve(config: Optional[str], comfy_dir: Optional[str], port: Optional[int] =
                               fast_disk=fast_disk or bool(settings().fast_disk)))
     from .chat_service import Chats
     chats = Chats.for_library(library)
+    chats.make_room = runner.make_room  # the chat model didn't fit: unload the image model
     from .chat_pictures import ScenePictures
     pictures = ScenePictures(chats, runner, library)
     hub = Hub(library, index, runner, chats, pictures)

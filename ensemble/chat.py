@@ -33,6 +33,7 @@ import dataclasses
 import hashlib
 import http.client
 import json
+import logging
 import os
 import re
 import secrets
@@ -43,7 +44,7 @@ import tomllib
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union
 from urllib.parse import urlsplit
 
 from .characters import FILE as CHARACTER_FILE, toml_str
@@ -198,10 +199,11 @@ def format_settings(s: ChatSettings) -> str:
 class OllamaError(Exception):
     """A failed Ollama request. ``hint`` says what the user can do about it."""
 
-    def __init__(self, message: str, hint: str = "", status: Optional[int] = None) -> None:
+    def __init__(self, message: str, hint: str = "", status: Optional[int] = None, oom: bool = False) -> None:
         super().__init__(message)
         self.hint = hint
         self.status = status
+        self.oom = oom      # out of GPU memory (the model didn't fit when it loaded)
 
 
 def _error(message: str, model: str = "", status: Optional[int] = None) -> OllamaError:
@@ -209,7 +211,7 @@ def _error(message: str, model: str = "", status: Optional[int] = None) -> Ollam
     if model and ("not found" in low or status == 404):
         return OllamaError(f"Model {model} isn't in Ollama", f"ollama pull {model}", status)
     if "out of memory" in low or "cudamalloc" in low or "cuda error" in low:
-        return OllamaError(message, "Lower GPU layers or context size", status)
+        return OllamaError(message, "Lower GPU layers or context size", status, oom=True)
     return OllamaError(message, status=status)
 
 
@@ -263,6 +265,18 @@ class ChatStream:
 
     def __iter__(self) -> Iterator[str]:
         parts: List[str] = []
+        retried = False
+        while True:
+            try:
+                yield from self._attempt(parts)
+                return
+            except OllamaError as e:
+                # out of GPU memory before any text: the model didn't fit when it loaded
+                if parts or retried or self._cancelled or not self._client._make_room(e):
+                    raise
+                retried = True
+
+    def _attempt(self, parts: List[str]) -> Iterator[str]:
         model = self._body.get("model", "")
         with self._lock:
             if self._cancelled:
@@ -304,9 +318,11 @@ class ChatStream:
 
 
 class OllamaClient:
-    """Ollama's HTTP API: ``/api/version``, ``/api/tags``, ``/api/show`` and ``/api/chat``."""
+    """Ollama's HTTP API: ``/api/version``, ``/api/tags``, ``/api/show``, ``/api/ps`` and ``/api/chat``
+    (``/api/generate`` only to unload a model)."""
 
-    def __init__(self, url: str = ChatConfig.url, timeout: float = 10.0, read_timeout: float = 600.0) -> None:
+    def __init__(self, url: str = ChatConfig.url, timeout: float = 10.0, read_timeout: float = 600.0,
+                 make_room: Optional[Callable[[], bool]] = None) -> None:
         parts = urlsplit(url if "://" in url else f"http://{url}")
         if parts.scheme not in ("http", "https") or not parts.hostname:
             raise ValueError(f"not an Ollama URL: {url!r}")
@@ -317,6 +333,14 @@ class OllamaClient:
         self._base = parts.path.rstrip("/")
         self.timeout = timeout
         self.read_timeout = read_timeout   # a reply may wait on a model load or a long prompt
+        # Called when a request fails because the model didn't fit in GPU memory (before any text came):
+        # it frees some (unloads the image model) and returns True, and the request is sent once more.
+        self.make_room = make_room
+
+    @property
+    def local(self) -> bool:
+        """Ollama runs on this machine, so it shares the GPU with the image model."""
+        return self._host in ("localhost", "::1") or self._host.startswith("127.")
 
     # -------------------------------------------------------------- plumbing
     def _connect(self, timeout: float) -> http.client.HTTPConnection:
@@ -345,8 +369,26 @@ class OllamaClient:
             message = raw.strip() or f"HTTP {resp.status}"
         return _error(message, model, resp.status)
 
+    def _make_room(self, e: OllamaError) -> bool:
+        if not e.oom or self.make_room is None:
+            return False
+        try:
+            return bool(self.make_room())
+        except Exception:
+            logging.exception("making room in GPU memory failed")
+            return False
+
     def _json(self, method: str, path: str, body: Optional[dict] = None, model: str = "",
               timeout: Optional[float] = None) -> Any:
+        try:
+            return self._json_once(method, path, body, model, timeout)
+        except OllamaError as e:
+            if not self._make_room(e):
+                raise
+        return self._json_once(method, path, body, model, timeout)
+
+    def _json_once(self, method: str, path: str, body: Optional[dict], model: str,
+                   timeout: Optional[float]) -> Any:
         conn = self._connect(timeout or self.timeout)
         try:
             resp = self._send(conn, method, path, body)
@@ -372,6 +414,15 @@ class OllamaClient:
         """``capabilities`` (``vision``, ``thinking``, ...), ``model_info``, ``parameters``."""
         return self._json("POST", "/api/show", {"model": model}, model=model)
 
+    def loaded(self) -> List[dict]:
+        """The models in memory now: ``name``, ``size``, ``size_vram`` (bytes), ``expires_at``."""
+        return list(self._json("GET", "/api/ps").get("models") or [])
+
+    def unload(self, model: str) -> None:
+        """Unload ``model`` now (``keep_alive`` 0). A request running on it finishes first."""
+        self._json("POST", "/api/generate", {"model": model, "keep_alive": 0}, model=model,
+                   timeout=self.read_timeout)
+
     @staticmethod
     def body(model: str, messages: List[dict], options: Optional[dict] = None, think: bool = False,
              keep_alive: Optional[str] = None, format: Optional[Union[str, dict]] = None,
@@ -390,10 +441,19 @@ class OllamaClient:
 
     def chat(self, model: str, messages: List[dict], **kw: Any) -> ChatResult:
         """A whole reply at once: summaries, memory extraction (``format``: a JSON schema), captions."""
-        final = self._json("POST", "/api/chat", self.body(model, messages, stream=False, **kw),
-                           model=model, timeout=self.read_timeout)
-        if "error" in final:
-            raise _error(str(final["error"]), model)
+        body = self.body(model, messages, stream=False, **kw)
+
+        def once() -> dict:
+            final = self._json_once("POST", "/api/chat", body, model, self.read_timeout)
+            if "error" in final:
+                raise _error(str(final["error"]), model)
+            return final
+        try:
+            final = once()
+        except OllamaError as e:
+            if not self._make_room(e):
+                raise
+            final = once()
         return ChatResult.from_final(final, (final.get("message") or {}).get("content") or "")
 
 

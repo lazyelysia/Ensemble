@@ -39,6 +39,7 @@ import random
 import re
 import shutil
 import sys
+import threading
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -102,6 +103,7 @@ class Worker(QThread):
     warning = Signal(str)
     error = Signal(str, str)        # message, details
     job_finished = Signal(str)
+    models_unloaded = Signal(bool, str)  # ok, message
 
     def __init__(self, comfy_dir: Optional[str], verbose: bool = False, fast_disk: bool = False) -> None:
         super().__init__()
@@ -118,6 +120,9 @@ class Worker(QThread):
 
     def stop(self) -> None:
         self.runner.stop()
+
+    def unload_models(self) -> None:
+        self.runner.unload_models()
 
     def refresh_lists(self) -> None:
         self.runner.refresh_lists()
@@ -156,6 +161,8 @@ class Worker(QThread):
                 self.error.emit(ev["message"], ev["details"])
             else:  # a phone's job: no dialog on the PC
                 self.warning.emit(f"{job.source}'s job failed: {ev['message']}")
+        elif t == "models_unloaded":
+            self.models_unloaded.emit(ev["ok"], ev["message"])
         elif t == "job_finished":
             job = ev["job"]
             if _own(job):
@@ -311,8 +318,11 @@ class MainWindow(QMainWindow):
         w.warning.connect(lambda m: self.statusBar().showMessage(m, 10000))
         w.error.connect(self._on_error)
         w.job_finished.connect(lambda m: self.statusBar().showMessage(m, 6000))
+        w.models_unloaded.connect(self._on_models_unloaded)
+        self.chat_events.event.connect(self._on_chat_models_unloaded)
         # pictures of a chat's scene: the chat model writes the prompt, this window's engine draws it
         self.pictures = ScenePictures(self.chats, w.runner, self.library)
+        self.chats.make_room = w.runner.make_room  # the chat model didn't fit: unload the image model
         self.chat_page.set_pictures(self.pictures)
         # the phone server, on this window's engine and library (Settings › Phone)
         self.phone = PhoneHost(self.library, w.runner, self, self.chats, self.pictures)
@@ -530,6 +540,9 @@ class MainWindow(QMainWindow):
         self.app_menu.addAction(act("Open image…", self.open_image, [QKeySequence.StandardKey.Open]))
         self.app_menu.addAction(act("Open output folder", open_folder))
         self.app_menu.addAction(act("Change output folder…", self.choose_out_dir))
+        self.app_menu.addSeparator()
+        self.app_menu.addAction(act("Unload image model", self.unload_image_model))
+        self.app_menu.addAction(act("Unload chat model", self.unload_chat_model))
         self.app_menu.addSeparator()
         self.app_menu.addAction(act("Quit", self.close, [QKeySequence.StandardKey.Quit]))
         act("Generate", self.generate, ["Ctrl+Return", "Ctrl+Enter"])
@@ -1961,6 +1974,34 @@ class MainWindow(QMainWindow):
         gone = sum(len(set(old.get(k, ())) - set(lists[k])) for k in keys)
         self.statusBar().showMessage(f"Model lists refreshed · {added} new, {gone} gone" if added or gone
                                      else "Model lists refreshed · no changes", 5000)
+
+    # ------------------------------------------------------------------ unloading models
+    def unload_image_model(self) -> None:
+        """Free the image model's VRAM and RAM; the next job loads it again (☰ menu)."""
+        self.statusBar().showMessage("Unloading the image model after the current job…" if self.busy
+                                     else "Unloading the image model…", 6000)
+        self.worker.unload_models()
+
+    def _on_models_unloaded(self, ok: bool, message: str) -> None:
+        self.statusBar().showMessage(message, 6000 if ok else 10000)
+        if ok and self.ready and not self.busy:
+            self._set_engine("ComfyUI ready · image model unloaded", theme.GREEN)
+
+    def unload_chat_model(self) -> None:
+        """Unload whatever Ollama has in memory (☰ menu). An HTTP call, so off the window's thread;
+        the result comes back as a ``chat_models_unloaded`` event."""
+        self.statusBar().showMessage("Unloading the chat model…", 6000)
+
+        def run() -> None:
+            try:
+                self.chats.unload_models()
+            except Exception:
+                logging.info("unloading the chat model failed", exc_info=True)  # reported by the event
+        threading.Thread(target=run, name="unload-chat-model", daemon=True).start()
+
+    def _on_chat_models_unloaded(self, ev: dict) -> None:
+        if ev["type"] == "chat_models_unloaded":
+            self.statusBar().showMessage(ev["message"], 6000 if ev["ok"] else 10000)
 
     def _on_start_failed(self, msg: str) -> None:
         self._set_engine("ComfyUI failed to start", theme.RED)

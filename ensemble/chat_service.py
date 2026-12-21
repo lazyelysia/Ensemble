@@ -51,7 +51,8 @@ quick and hand off to their own thread or loop):
 - ``memory_changed`` (cid, chat_id, source): ``memory.md`` or its log changed;
 - ``chat_created`` (cid, chat_id, source), ``chat_trashed`` (cid, chat_id, entry, source),
   ``chat_restored`` (restored: [(trash Entry, cid, chat_id)], source);
-- ``chat_settings_saved`` (cid, settings, source).
+- ``chat_settings_saved`` (cid, settings, source);
+- ``chat_models_unloaded`` (ok, models: the names unloaded, message): after ``unload_models``.
 """
 
 from __future__ import annotations
@@ -132,6 +133,10 @@ class Chats:
         self._clients: Dict[str, OllamaClient] = {}
         self._thread: Optional[threading.Thread] = None
         self._stopping = False
+        # Frees GPU memory when the chat model doesn't fit (the window and the phone server set it to
+        # JobRunner.make_room, which unloads the image model); True if it freed some. Used only when
+        # Ollama runs on this machine.
+        self.make_room: Optional[Callable[[], bool]] = None
 
     @classmethod
     def for_library(cls, library: Any, **kw: Any) -> "Chats":
@@ -151,7 +156,10 @@ class Chats:
         url = self.config().url
         with self._cond:
             if url not in self._clients:
-                self._clients[url] = OllamaClient(url)
+                client = OllamaClient(url)
+                if client.local:
+                    client.make_room = lambda: self.make_room is not None and self.make_room()
+                self._clients[url] = client
             return self._clients[url]
 
     def _lock_for(self, key: Key) -> threading.Lock:
@@ -507,6 +515,26 @@ class Chats:
             self._drop(lambda r: True)
             if self._current is not None:
                 self._cancel_current()
+
+    def unload_models(self) -> List[str]:
+        """Unload every model Ollama has in memory, to free VRAM for the image model; the next
+        request loads its model again. Blocks (an HTTP call per model), so call it off the window's
+        thread. A reply running now finishes first. Returns the names unloaded and emits
+        ``chat_models_unloaded``."""
+        client, done = self.client(), []
+        try:
+            for m in client.loaded():
+                name = str(m.get("name") or m.get("model") or "")
+                if name:
+                    client.unload(name)
+                    done.append(name)
+        except OllamaError as e:
+            msg = f"Could not unload the chat model: {e}"
+            self.events.emit("chat_models_unloaded", ok=False, models=done, message=msg)
+            raise
+        msg = f"Unloaded {', '.join(done)}" if done else "No chat model was loaded"
+        self.events.emit("chat_models_unloaded", ok=True, models=done, message=msg)
+        return done
 
     def stop(self, timeout: Optional[float] = 5.0) -> None:
         """Cancel everything and end the worker thread."""
